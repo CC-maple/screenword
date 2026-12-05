@@ -2,6 +2,7 @@
 
 mod card;
 mod dialog;
+mod menu;
 
 use screenword::capture::{self, Capture};
 use screenword::capture_window;
@@ -299,6 +300,7 @@ struct App {
     detail: HWND,
     overlay: HWND,
     card: card::Card,
+    menu: menu::Menu,
     profile: glass::Profile,
     last_selection: Option<RECT>,
     settings_dialog: Option<dialog::Dialog>,
@@ -364,6 +366,7 @@ impl App {
     /// 外观变化后，让浮窗和已打开的对话框都用上新的外观。
     unsafe fn apply_look(&mut self) {
         let look = self.look();
+        self.menu.set_look(look, self.card.transparency);
         self.card.set_look(look);
         self.card.invalidate();
         let _ = self.render_card(None);
@@ -375,6 +378,9 @@ impl App {
             if let Some(dialog) = dialog {
                 dialog.set_look(look);
             }
+        }
+        if self.menu.is_open() {
+            self.menu.refresh();
         }
     }
 
@@ -473,7 +479,8 @@ impl App {
         }
     }
 
-    unsafe fn hide_result(&self) {
+    unsafe fn hide_result(&mut self) {
+        self.menu.close();
         let _ = KillTimer(self.main, GLASS_TIMER_ID);
         let _ = ShowWindow(self.main, SW_HIDE);
     }
@@ -636,6 +643,15 @@ fn run_app(mode: AppMode, log_level: Level) -> Result<(), String> {
             hinstance,
         )?;
         register_class(
+            w!("ScreenWordMenu"),
+            Some(menu_wndproc),
+            icon,
+            cursor,
+            HBRUSH((COLOR_WINDOW.0 as isize + 1) as *mut c_void),
+            WNDCLASS_STYLES(0),
+            hinstance,
+        )?;
+        register_class(
             w!("ScreenWordDetail"),
             Some(detail_wndproc),
             icon,
@@ -679,6 +695,17 @@ fn run_app(mode: AppMode, log_level: Level) -> Result<(), String> {
             paths,
             store,
             log_path,
+            menu: menu::Menu::new(
+                hinstance,
+                dpi,
+                fonts.body,
+                card::Look {
+                    appearance: profile.appearance,
+                    tier: profile.tier(),
+                    low_gamut: profile.low_gamut(),
+                },
+                transparency,
+            ),
             fonts,
             main: HWND::default(),
             settings: HWND::default(),
@@ -1053,27 +1080,36 @@ unsafe fn show_tray_menu(app: &mut App) {
     let _ = DestroyMenu(menu);
 }
 
-unsafe fn show_card_menu(app: &App) {
-    let Ok(menu) = CreatePopupMenu() else { return };
-    for (id, label) in [
-        (ID_MAIN_COPY_SOURCE, w!("复制原文")),
-        (ID_MAIN_COPY_TRANSLATION, w!("复制释义")),
-        (ID_MAIN_HISTORY, w!("历史记录")),
-        (ID_MAIN_SETTINGS, w!("设置")),
-        (ID_MAIN_HIDE, w!("隐藏")),
-        (ID_MAIN_EXIT, w!("退出")),
-    ] {
-        let _ = AppendMenuW(menu, MF_STRING, id, label);
+/// 打开卡片「⋯」菜单：玻璃浮层，排在卡片外侧，不遮挡卡片。
+unsafe fn show_card_menu(app: &mut App) {
+    if app.menu.is_open() {
+        app.menu.close();
+        return;
     }
-    let mut rect = RECT::default();
-    let _ = GetWindowRect(app.main, &mut rect);
-    let choice = TrackPopupMenu(
-        menu, TPM_RIGHTALIGN | TPM_RETURNCMD | TPM_NONOTIFY,
-        rect.right - app.card.margin - app.s(8), rect.top + app.card.margin + app.s(card::HEADER), 0, app.main, None,
-    );
-    let _ = DestroyMenu(menu);
-    if choice.0 != 0 {
-        let _ = PostMessageW(app.main, WM_COMMAND, WPARAM(choice.0 as usize), LPARAM(0));
+    let mut rc = RECT::default();
+    if GetWindowRect(app.main, &mut rc).is_err() {
+        return;
+    }
+    let m = app.card.margin;
+    let card = RECT {
+        left: rc.left + m,
+        top: rc.top + m,
+        right: rc.right - m,
+        bottom: rc.bottom - m,
+    };
+    let items = vec![
+        menu::MenuItem { id: ID_MAIN_COPY_SOURCE, label: "复制原文", separator: false },
+        menu::MenuItem { id: ID_MAIN_COPY_TRANSLATION, label: "复制释义", separator: false },
+        menu::MenuItem { id: ID_MAIN_HISTORY, label: "历史记录", separator: true },
+        menu::MenuItem { id: ID_MAIN_SETTINGS, label: "设置", separator: false },
+        menu::MenuItem { id: ID_MAIN_HIDE, label: "隐藏", separator: true },
+        menu::MenuItem { id: ID_MAIN_EXIT, label: "退出", separator: false },
+    ];
+    app.menu.owner = app.main;
+    app.menu.set_look(app.look(), app.card.transparency);
+    let param = app as *mut App as *const c_void;
+    if let Err(e) = app.menu.open(param, card, items) {
+        logging::error(0, "card_menu", &e);
     }
 }
 
@@ -1617,6 +1653,7 @@ unsafe fn exit_app(app: &mut App) {
         return;
     }
     app.exiting = true;
+    app.menu.close();
     app.save_window_position();
     app.save_config();
     if app.overlay.0.is_null() {
@@ -2344,6 +2381,10 @@ unsafe extern "system" fn main_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             show_card_menu(app);
             LRESULT(0)
         }
+        WM_KEYDOWN if app.menu.is_open() => {
+            app.menu.key_down(wparam.0 as u16);
+            LRESULT(0)
+        }
         WM_KEYDOWN if wparam.0 == usize::from(VK_ESCAPE.0) => {
             let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
             LRESULT(0)
@@ -2475,6 +2516,7 @@ unsafe extern "system" fn main_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             LRESULT(0)
         }
         WM_ENTERSIZEMOVE => {
+            app.menu.close();
             // 拖动期间冻结玻璃背景：不再抓屏，避免提交全透明帧造成的闪屏。
             app.moving = true;
             LRESULT(0)
@@ -2489,6 +2531,7 @@ unsafe extern "system" fn main_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             LRESULT(0)
         }
         WM_DESTROY => {
+            app.menu.close();
             remove_tray(app);
             let _ = UnregisterHotKey(hwnd, HOTKEY_ID);
             PostQuitMessage(0);
@@ -2496,6 +2539,19 @@ unsafe extern "system" fn main_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
+}
+
+unsafe extern "system" fn menu_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if msg == WM_NCCREATE {
+        finish_nccreate(hwnd, lparam);
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    let Some(app) = app_from(hwnd) else {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    };
+    app.menu
+        .dispatch(hwnd, msg, wparam, lparam)
+        .unwrap_or_else(|| DefWindowProcW(hwnd, msg, wparam, lparam))
 }
 
 unsafe extern "system" fn overlay_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
