@@ -602,6 +602,158 @@ pub unsafe fn capture_screen(rect: RECT) -> Option<Backdrop> {
     Some(Backdrop { width, height, pixels })
 }
 
+/// 窗口可见时抓取它背后的画面。
+/// 
+/// 分层窗口按 src_over 合成：屏幕 = 窗口预乘色 + (1 - α) · 背景。窗口位图已知，
+/// 就能从抓到的屏幕像素里反解出背景，不必先提交一张全透明帧（那样窗口会闪一下）。
+/// 不透明的位置（文字、描边，以及亮背景上被亮度钳制到不透明的玻璃）无法反解，
+/// 用同一行、同一列最近的可信像素线性插值补上。
+pub unsafe fn capture_backdrop(rect: RECT, frame: &Surface) -> Option<Backdrop> {
+    let raw = capture_screen(rect)?;
+    if frame.size.cx != raw.width || frame.size.cy != raw.height {
+        return None;
+    }
+    let pixels =
+        recover_backdrop(&raw.pixels, frame.pixels(), raw.width as usize, raw.height as usize)?;
+    Some(Backdrop { width: raw.width, height: raw.height, pixels })
+}
+
+/// 从“窗口可见时抓到的屏幕”里还原背景。`screen` 与 `frame` 都是 BGRA，`frame` 为预乘 alpha。
+fn recover_backdrop(screen: &[u8], frame: &[u8], width: usize, height: usize) -> Option<Vec<u8>> {
+    let count = width.checked_mul(height)?;
+    if screen.len() != count * 4 || frame.len() != count * 4 {
+        return None;
+    }
+    let mut out = screen.to_vec();
+    let mut known = vec![false; count];
+    for i in 0..count {
+        let alpha = frame[i * 4 + 3] as i32;
+        if alpha >= 240 {
+            continue;
+        }
+        known[i] = true;
+        if alpha == 0 {
+            continue;
+        }
+        let inverse = 255 - alpha;
+        for c in 0..3 {
+            let value = (screen[i * 4 + c] as i32 - frame[i * 4 + c] as i32) * 255 / inverse;
+            out[i * 4 + c] = value.clamp(0, 255) as u8;
+        }
+    }
+    fill_unknown(&mut out, &known, width, height);
+    Some(out)
+}
+
+/// 用同一行、同一列最近的可信像素线性插值，补上无法反解的不透明位置。
+fn fill_unknown(pixels: &mut [u8], known: &[bool], width: usize, height: usize) {
+    const NONE: u32 = u32::MAX;
+    let count = width * height;
+    let mut left = vec![NONE; count];
+    let mut right = vec![NONE; count];
+    let mut top = vec![NONE; count];
+    let mut bottom = vec![NONE; count];
+    for y in 0..height {
+        let row = y * width;
+        let mut last = NONE;
+        for x in 0..width {
+            if known[row + x] {
+                last = x as u32;
+            }
+            left[row + x] = last;
+        }
+        let mut next = NONE;
+        for x in (0..width).rev() {
+            if known[row + x] {
+                next = x as u32;
+            }
+            right[row + x] = next;
+        }
+    }
+    for x in 0..width {
+        let mut last = NONE;
+        for y in 0..height {
+            if known[y * width + x] {
+                last = y as u32;
+            }
+            top[y * width + x] = last;
+        }
+        let mut next = NONE;
+        for y in (0..height).rev() {
+            if known[y * width + x] {
+                next = y as u32;
+            }
+            bottom[y * width + x] = next;
+        }
+    }
+    let mut sum = [0u64; 3];
+    let mut total = 0u64;
+    for i in 0..count {
+        if known[i] {
+            for c in 0..3 {
+                sum[c] += pixels[i * 4 + c] as u64;
+            }
+            total += 1;
+        }
+    }
+    let mean = if total > 0 {
+        [(sum[0] / total) as u8, (sum[1] / total) as u8, (sum[2] / total) as u8]
+    } else {
+        [0u8; 3]
+    };
+    for y in 0..height {
+        for x in 0..width {
+            let i = y * width + x;
+            if known[i] {
+                continue;
+            }
+            let mut acc = [0f32; 3];
+            let mut weight = 0f32;
+            let (l, r) = (left[i], right[i]);
+            if l != NONE && r != NONE {
+                let span = (r - l) as f32;
+                let at = (x as u32 - l) as f32;
+                for c in 0..3 {
+                    let a = pixels[(y * width + l as usize) * 4 + c] as f32;
+                    let b = pixels[(y * width + r as usize) * 4 + c] as f32;
+                    acc[c] += (a * (span - at) + b * at) / span;
+                }
+                weight += 1.0;
+            } else if l != NONE || r != NONE {
+                let anchor = if l != NONE { l } else { r } as usize;
+                for c in 0..3 {
+                    acc[c] += pixels[(y * width + anchor) * 4 + c] as f32;
+                }
+                weight += 1.0;
+            }
+            let (t, b) = (top[i], bottom[i]);
+            if t != NONE && b != NONE {
+                let span = (b - t) as f32;
+                let at = (y as u32 - t) as f32;
+                for c in 0..3 {
+                    let a = pixels[(t as usize * width + x) * 4 + c] as f32;
+                    let d = pixels[(b as usize * width + x) * 4 + c] as f32;
+                    acc[c] += (a * (span - at) + d * at) / span;
+                }
+                weight += 1.0;
+            } else if t != NONE || b != NONE {
+                let anchor = if t != NONE { t } else { b } as usize;
+                for c in 0..3 {
+                    acc[c] += pixels[(anchor * width + x) * 4 + c] as f32;
+                }
+                weight += 1.0;
+            }
+            for c in 0..3 {
+                pixels[i * 4 + c] = if weight > 0.0 {
+                    (acc[c] / weight).round().clamp(0.0, 255.0) as u8
+                } else {
+                    mean[c]
+                };
+            }
+        }
+    }
+}
+
 /// 降采样并模糊后的背景，颜色为 0..1 的 BGR 浮点。
 pub struct Blurred {
     pub width: i32,
@@ -1396,5 +1548,53 @@ mod tests {
             println!("  解析结果: {:?}", parse_edid(&edid));
         }
         println!("本机: {}", DisplayProfile::detect().describe());
+    }
+
+    #[test]
+    fn backdrop_is_recovered_from_a_visible_window() {
+        let (w, h) = (24usize, 16usize);
+        let mut backdrop = vec![0u8; w * h * 4];
+        let mut frame = vec![0u8; w * h * 4];
+        let mut screen = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y * w + x) * 4;
+                backdrop[i] = (40 + x * 6) as u8;
+                backdrop[i + 1] = (60 + y * 8) as u8;
+                backdrop[i + 2] = 150;
+                backdrop[i + 3] = 255;
+                // 外圈全透明、中间半透明玻璃、一小块不透明“文字”。
+                let alpha: u32 = if x < 2 || y < 2 || x >= w - 2 || y >= h - 2 {
+                    0
+                } else if (10..13).contains(&x) && (6..9).contains(&y) {
+                    255
+                } else {
+                    140
+                };
+                frame[i] = (30 * alpha / 255) as u8;
+                frame[i + 1] = (50 * alpha / 255) as u8;
+                frame[i + 2] = (70 * alpha / 255) as u8;
+                frame[i + 3] = alpha as u8;
+                for c in 0..3 {
+                    screen[i + c] = (frame[i + c] as u32
+                        + backdrop[i + c] as u32 * (255 - alpha) / 255)
+                        .min(255) as u8;
+                }
+                screen[i + 3] = 255;
+            }
+        }
+        let out = recover_backdrop(&screen, &frame, w, h).expect("应能还原背景");
+        for i in 0..(w * h) {
+            let alpha = frame[i * 4 + 3];
+            for c in 0..3 {
+                let got = out[i * 4 + c] as i32;
+                let want = backdrop[i * 4 + c] as i32;
+                let tolerance = if alpha == 0 { 0 } else { 6 };
+                assert!(
+                    (got - want).abs() <= tolerance,
+                    "像素 {i} 通道 {c}：alpha={alpha} 还原 {got}，实际 {want}"
+                );
+            }
+        }
     }
 }

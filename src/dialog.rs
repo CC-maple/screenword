@@ -411,6 +411,8 @@ pub struct Dialog {
     close_pressed: bool,
     rendering: bool,
     dirty: bool,
+    // 是否正处于系统移动/缩放循环中（拖动窗口时为 true）。
+    moving: bool,
 }
 
 impl Dialog {
@@ -443,6 +445,7 @@ impl Dialog {
             close_pressed: false,
             rendering: false,
             dirty: false,
+            moving: false,
         }
     }
 
@@ -542,6 +545,7 @@ impl Dialog {
     }
 
     pub unsafe fn show(&mut self, activate: bool) {
+        self.moving = false;
         let _ = self.render(None);
         let _ = ShowWindow(self.hwnd, if activate { SW_SHOWNORMAL } else { SW_SHOWNOACTIVATE });
         let _ = SetTimer(self.hwnd, CARET_TIMER_ID, CARET_BLINK_MS, None);
@@ -770,20 +774,36 @@ impl Dialog {
 
         // ---- 玻璃底板（带缓存）----
         let key = (sw, sh, rect.left, rect.top, self.epoch);
-        if self.plate_key != Some(key) {
+        // 拖动期间只复用尺寸相同的缓存底板：不提交全透明帧，也不抓屏。
+        let reuse = self.moving
+            && self.plate_key.map(|cached| cached.0 == sw && cached.1 == sh).unwrap_or(false);
+        if self.plate_key != Some(key) && !reuse {
             let mut blurred: Option<Blurred> = None;
             if self.look.tier.uses_backdrop() {
-                if visible {
-                    if let Some(blank) = &self.blank {
-                        blank.present(hwnd, at)?;
+                // 窗口可见时优先“反解”：从抓到的屏幕里减掉窗口自己的贡献，
+                // 不必提交全透明帧，所以不会闪屏。
+                let recovered = match &self.front {
+                    Some(front) if visible => glass::capture_backdrop(rect, front),
+                    _ => None,
+                };
+                let captured = match recovered {
+                    Some(backdrop) => Some(backdrop),
+                    None => {
+                        // 退路：先提交全透明帧再抓屏，窗口会有一瞬间不可见。
+                        if visible {
+                            if let Some(blank) = &self.blank {
+                                blank.present(hwnd, at)?;
+                            }
+                        }
+                        let captured = glass::capture_screen(rect);
+                        if visible {
+                            if let Some(front) = &self.front {
+                                let _ = front.present(hwnd, at);
+                            }
+                        }
+                        captured
                     }
-                }
-                let captured = glass::capture_screen(rect);
-                if visible {
-                    if let Some(front) = &self.front {
-                        let _ = front.present(hwnd, at);
-                    }
-                }
+                };
                 let (factor, blur_radius, passes) = match self.look.tier {
                     Tier::High => (4, 6, 3),
                     Tier::Medium => (6, 3, 3),
@@ -1952,7 +1972,8 @@ impl Dialog {
                 self.caret_on = true;
             }
         } else if id == GLASS_TIMER_ID {
-            if !self.hwnd.0.is_null() && IsWindowVisible(self.hwnd).as_bool() {
+            // 定时重抓背景；拖动期间不抓，避免闪屏。
+            if !self.moving && !self.hwnd.0.is_null() && IsWindowVisible(self.hwnd).as_bool() {
                 self.epoch = self.epoch.wrapping_add(1);
                 self.invalidate();
             }
@@ -2038,10 +2059,24 @@ impl Dialog {
                 self.invalidate();
                 None
             }
-            WM_EXITSIZEMOVE | WM_WINDOWPOSCHANGED => {
-                // 窗口移动或缩放后背后的内容变了，重新抓屏。
+            WM_ENTERSIZEMOVE => {
+                // 拖动期间冻结背景：每一步移动都不再抓屏，避免闪屏。
+                self.moving = true;
+                None
+            }
+            WM_EXITSIZEMOVE => {
+                // 拖完重抓一次，让玻璃对齐最终位置（抓屏不再需要隐藏窗口，不会闪）。
+                self.moving = false;
                 self.epoch = self.epoch.wrapping_add(1);
                 self.invalidate();
+                None
+            }
+            WM_WINDOWPOSCHANGED => {
+                // 程序自己移动或缩放窗口后背后的内容变了，重新抓屏；拖动期间由上面冻结。
+                if !self.moving {
+                    self.epoch = self.epoch.wrapping_add(1);
+                    self.invalidate();
+                }
                 None
             }
             WM_TIMER => {

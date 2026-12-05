@@ -306,6 +306,8 @@ struct App {
     detail_dialog: Option<dialog::Dialog>,
     /// 设置面板关闭时是否已经保存（没保存就按配置还原外观预览）。
     settings_saved: bool,
+    /// 是否正处于系统移动/缩放循环中（拖动浮窗时为 true）。
+    moving: bool,
     /// 样例渲染模式下的历史数据（不读写真实数据库）。
     fixture_history: Option<Vec<Entry>>,
     hotkey: Option<Hotkey>,
@@ -395,6 +397,7 @@ impl App {
     unsafe fn render_card(&mut self, target: Option<HDC>) -> windows::core::Result<()> {
         let fonts = [self.fonts.small, self.fonts.card_source, self.fonts.card_translation];
         self.card.set_look(self.look());
+        self.card.set_frozen(self.moving);
         self.card.render(self.main, target, self.dpi, fonts)?;
         if target.is_none() && IsWindowVisible(self.main).as_bool() {
             let mut rect = RECT::default();
@@ -689,6 +692,7 @@ fn run_app(mode: AppMode, log_level: Level) -> Result<(), String> {
             history_dialog: None,
             detail_dialog: None,
             settings_saved: false,
+            moving: false,
             fixture_history,
             hotkey: None,
             taskbar_created: if is_normal {
@@ -1091,6 +1095,7 @@ unsafe fn handle_tray_message(app: &mut App, lparam: LPARAM) {
 }
 
 unsafe fn show_main_from_second_instance(app: &mut App) {
+    app.moving = false;
     app.show_result(true);
     let _ = SetForegroundWindow(app.main);
 }
@@ -2402,8 +2407,8 @@ unsafe extern "system" fn main_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == GLASS_TIMER_ID => {
-            // 定时重抓背景，让玻璃跟上背后内容的变化。
-            if IsWindowVisible(hwnd).as_bool() && !app.busy && app.overlay.0.is_null() {
+            // 定时重抓背景，让玻璃跟上背后内容的变化；拖动期间不抓，避免闪屏。
+            if !app.moving && IsWindowVisible(hwnd).as_bool() && !app.busy && app.overlay.0.is_null() {
                 app.card.invalidate();
                 let _ = app.render_card(None);
             }
@@ -2469,9 +2474,18 @@ unsafe extern "system" fn main_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             app.hide_result();
             LRESULT(0)
         }
+        WM_ENTERSIZEMOVE => {
+            // 拖动期间冻结玻璃背景：不再抓屏，避免提交全透明帧造成的闪屏。
+            app.moving = true;
+            LRESULT(0)
+        }
         WM_EXITSIZEMOVE => {
+            app.moving = false;
             app.last_selection = None;
             app.save_window_position();
+            // 拖完重抓一次，让玻璃对齐最终位置（抓屏不再需要隐藏窗口，不会闪）。
+            app.card.invalidate();
+            let _ = app.render_card(None);
             LRESULT(0)
         }
         WM_DESTROY => {

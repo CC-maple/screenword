@@ -51,6 +51,8 @@ pub struct Card {
     blank: Option<Surface>,
     ink_main: Option<Surface>,
     ink_dim: Option<Surface>,
+    // 拖动期间为 true：底板只复用缓存，不再抓屏（避免提交全透明帧造成闪屏）。
+    frozen: bool,
 }
 
 unsafe fn draw_text(hdc: HDC, text: &str, font: HFONT, rect: &mut RECT, flags: DRAW_TEXT_FORMAT) {
@@ -128,6 +130,11 @@ impl Card {
     /// 让下一次渲染重新抓取背景。
     pub fn invalidate(&mut self) {
         self.epoch = self.epoch.wrapping_add(1);
+    }
+
+    /// 冻结或解冻背景抓取。拖动窗口期间冻结，渲染只复用尺寸相同的缓存底板。
+    pub fn set_frozen(&mut self, frozen: bool) {
+        self.frozen = frozen;
     }
 
     pub fn scroll_by(&mut self, pixels: i32) {
@@ -223,22 +230,36 @@ impl Card {
 
         // ---- 玻璃底板（带缓存）----
         let key = (sw, sh, rect.left, rect.top, self.epoch);
-        if self.plate_key != Some(key) {
+        // 拖动期间只复用尺寸相同的缓存底板：不提交全透明帧，也不抓屏。
+        let reuse = self.frozen
+            && self.plate_key.map(|cached| cached.0 == sw && cached.1 == sh).unwrap_or(false);
+        if self.plate_key != Some(key) && !reuse {
             let mut blurred: Option<Blurred> = None;
             if look.tier.uses_backdrop() {
-                // 分层窗口自己也会被屏幕抓取包含，所以先提交一张全透明位图，
-                // 抓完立刻换回上一帧：窗口只在抓取的一瞬间不可见，不会闪屏。
-                if visible {
-                    if let Some(blank) = &self.blank {
-                        blank.present(hwnd, at)?;
+                // 窗口可见时优先“反解”：从抓到的屏幕里减掉窗口自己的贡献，
+                // 不必提交全透明帧，所以不会闪屏。
+                let recovered = match &self.front {
+                    Some(front) if visible => glass::capture_backdrop(rect, front),
+                    _ => None,
+                };
+                let captured = match recovered {
+                    Some(backdrop) => Some(backdrop),
+                    None => {
+                        // 退路：先提交全透明帧再抓屏，窗口会有一瞬间不可见。
+                        if visible {
+                            if let Some(blank) = &self.blank {
+                                blank.present(hwnd, at)?;
+                            }
+                        }
+                        let captured = glass::capture_screen(rect);
+                        if visible {
+                            if let Some(front) = &self.front {
+                                let _ = front.present(hwnd, at);
+                            }
+                        }
+                        captured
                     }
-                }
-                let captured = glass::capture_screen(rect);
-                if visible {
-                    if let Some(front) = &self.front {
-                        let _ = front.present(hwnd, at);
-                    }
-                }
+                };
                 let (factor, blur_radius, passes) = match look.tier {
                     Tier::High => (4, 6, 3),
                     Tier::Medium => (6, 3, 3),
