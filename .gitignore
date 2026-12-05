@@ -1,0 +1,19 @@
+# Rust 构建产物（含 target 下的 Edge 预览残留）
+/target/
+
+# 本地临时与调试残留
+/.tmp/
+/build.log
+*.pdb
+
+# 便携模式运行数据（exe 同级的 data/）
+/data/
+
+# run-test 只保留脚本，截图、日志、out/render-data 都是跑出来的
+/run-test/*
+!/run-test/game.ps1
+!/run-test/acp_probe.js
+
+# 编辑器
+.vscode/
+.idea/
