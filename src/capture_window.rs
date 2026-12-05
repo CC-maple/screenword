@@ -95,7 +95,15 @@ pub fn capture_window_png(hwnd: HWND, out: &Path) -> Result<(), String> {
         let mut class = [0u16; 64];
         let class_len = GetClassNameW(hwnd, &mut class).max(0) as usize;
         let mut drawn = 0;
-        let layered_card = class[..class_len].iter().copied().eq("ScreenWordMain".encode_utf16());
+        // 四个窗口都是用 UpdateLayeredWindow 提交的分层窗口，PrintWindow 抓不到内容。
+        let layered_card = [
+            "ScreenWordMain",
+            "ScreenWordSettings",
+            "ScreenWordHistory",
+            "ScreenWordDetail",
+        ]
+        .iter()
+        .any(|name| class[..class_len].iter().copied().eq(name.encode_utf16()));
         let printed = if layered_card {
             SendMessageTimeoutW(hwnd, WM_PRINTCLIENT, WPARAM(mem_dc.0 as usize), LPARAM(0),
                 SMTO_ABORTIFHUNG, 1000, Some(&mut drawn)).0 != 0 && drawn == 1

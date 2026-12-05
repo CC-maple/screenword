@@ -1,6 +1,17 @@
 use serde::Deserialize;
 use std::path::Path;
 
+/// 渲染历史或记录窗口用的样例记录。
+#[derive(Clone, Debug, Deserialize)]
+pub struct FixtureEntry {
+    #[serde(default)]
+    pub time_text: String,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub translation: String,
+}
+
 #[derive(Clone, Debug, Deserialize)]
 pub struct Fixture {
     #[serde(default)]
@@ -11,6 +22,12 @@ pub struct Fixture {
     pub translation: String,
     #[serde(default)]
     pub error: Option<String>,
+    /// 渲染历史窗口用的样例记录（不读写真实数据库）。
+    #[serde(default)]
+    pub history: Vec<FixtureEntry>,
+    /// 渲染记录窗口用的样例记录；缺省时取 history 的第一条。
+    #[serde(default)]
+    pub detail: Option<FixtureEntry>,
 }
 
 impl Fixture {

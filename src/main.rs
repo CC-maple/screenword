@@ -1,7 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod card;
-mod theme;
+mod dialog;
 
 use screenword::capture::{self, Capture};
 use screenword::capture_window;
@@ -11,6 +11,7 @@ use screenword::db::{Entry, Store};
 use screenword::diagnostics;
 use screenword::dsh;
 use screenword::fixture::Fixture;
+use screenword::glass::{self, AppearanceSetting, Quality, Tier};
 use screenword::hotkey::{self, Hotkey};
 use screenword::logging::{self, Level};
 use screenword::ocr;
@@ -20,7 +21,7 @@ use std::ffi::c_void;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use windows::core::{w, PCWSTR, PWSTR};
+use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
     GetLastError, COLORREF, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT,
     WPARAM, ERROR_HOTKEY_ALREADY_REGISTERED,
@@ -36,21 +37,11 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
-use windows::Win32::UI::Controls::{
-    InitCommonControlsEx, ICC_BAR_CLASSES, ICC_LISTVIEW_CLASSES, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX,
-    LVCF_TEXT, LVCF_WIDTH, LVCF_SUBITEM, LVCFMT_LEFT, LVCOLUMNW, LVCOLUMNW_MASK, LVIF_TEXT,
-    LVITEMW,
-    LVM_DELETEALLITEMS, LVM_GETNEXTITEM, LVM_INSERTCOLUMNW, LVM_INSERTITEMW,
-    LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEMTEXTW, LVS_EX_FULLROWSELECT, LVS_EX_GRIDLINES,
-    LVS_REPORT, LVS_SHOWSELALWAYS, LVS_SINGLESEL, LVNI_SELECTED, NMHDR, NM_DBLCLK,
-    LVM_SETBKCOLOR, LVM_SETTEXTBKCOLOR, LVM_SETTEXTCOLOR,
-    TBM_SETPOS, TBM_SETRANGEMAX,
-};
 use windows::Win32::UI::HiDpi::{
     GetDpiForSystem, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    EnableWindow, GetKeyState, RegisterHotKey, ReleaseCapture, SetCapture, SetFocus, UnregisterHotKey,
+    GetKeyState, RegisterHotKey, ReleaseCapture, SetCapture, SetFocus, UnregisterHotKey,
     HOT_KEY_MODIFIERS, MOD_NOREPEAT, VK_ESCAPE,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -73,36 +64,80 @@ const ID_MAIN_COPY_SOURCE: usize = 1005;
 const ID_MAIN_COPY_TRANSLATION: usize = 1006;
 const ID_MAIN_HIDE: usize = 1007;
 
+// 设置面板：分段控件、滑块、按钮的 id 同时也是它们发出的通知 id。
 const ID_SET_SAVE: usize = 1101;
 const ID_SET_CANCEL: usize = 1102;
 const ID_SET_OPEN_DATA: usize = 1103;
 const ID_SET_BACKEND: usize = 1104;
 const ID_SET_DSH_CONNECT: usize = 1105;
 const ID_SET_DSH_NEW: usize = 1106;
+const ID_SET_MODE: usize = 1107;
+const ID_SET_REASONING: usize = 1108;
+const ID_SET_APPEARANCE: usize = 1109;
+const ID_SET_QUALITY: usize = 1110;
+const ID_SET_TRANSPARENCY: usize = 1111;
+// 设置面板：输入框与纯文字项（只用来取句柄、改文字、切换可见性）。
+const ID_SET_BASE_URL: usize = 1120;
+const ID_SET_API_KEY: usize = 1121;
+const ID_SET_MODEL: usize = 1122;
+const ID_SET_HOTKEY: usize = 1123;
+const ID_SET_TIMEOUT: usize = 1124;
+const ID_SET_DATA_PATH: usize = 1125;
+const ID_SET_DSH_STATUS: usize = 1126;
+const ID_SET_TRANSPARENCY_LABEL: usize = 1127;
+const ID_SET_TIER_HINT: usize = 1128;
+const ID_SET_SEC_MODEL: usize = 1130;
+const ID_SET_LBL_BACKEND: usize = 1131;
+const ID_SET_LBL_MODE: usize = 1132;
+const ID_SET_LBL_BASE_URL: usize = 1133;
+const ID_SET_LBL_API_KEY: usize = 1134;
+const ID_SET_LBL_MODEL: usize = 1135;
+const ID_SET_LBL_REASONING: usize = 1136;
+const ID_SET_LBL_DSH: usize = 1137;
+const ID_SET_SEC_LOOK: usize = 1140;
+const ID_SET_LBL_TRANSPARENCY: usize = 1141;
+const ID_SET_LBL_APPEARANCE: usize = 1142;
+const ID_SET_LBL_QUALITY: usize = 1143;
+const ID_SET_LBL_HOTKEY: usize = 1144;
+const ID_SET_LBL_TIMEOUT: usize = 1145;
+const ID_SET_LBL_SECONDS: usize = 1146;
+const ID_SET_SEC_DATA: usize = 1150;
+const ID_SET_LBL_DATA: usize = 1151;
 
 const ID_HIST_SEARCH: usize = 1201;
 const ID_HIST_OPEN: usize = 1202;
 const ID_HIST_COPY: usize = 1203;
 const ID_HIST_CLOSE: usize = 1204;
+const ID_HIST_LIST: usize = 1205;
+const ID_HIST_SEARCH_FIELD: usize = 1206;
+const ID_HIST_STATUS: usize = 1207;
 
 const ID_DETAIL_COPY: usize = 1301;
 const ID_DETAIL_CLOSE: usize = 1302;
+const ID_DETAIL_SOURCE: usize = 1303;
+const ID_DETAIL_TRANSLATION: usize = 1304;
+const ID_DETAIL_TIME: usize = 1305;
+const ID_DETAIL_SEC_SOURCE: usize = 1306;
+const ID_DETAIL_SEC_TRANSLATION: usize = 1307;
 
 const ID_TRAY_SHOW: usize = 1401;
 const ID_TRAY_HISTORY: usize = 1402;
 const ID_TRAY_SETTINGS: usize = 1403;
 const ID_TRAY_EXIT: usize = 1404;
 
-const WM_SETFONT_VALUE: u32 = 0x0030;
-const CB_ADDSTRING_VALUE: u32 = 0x0143;
-const CB_SETCURSEL_VALUE: u32 = 0x014E;
-const CB_GETCURSEL_VALUE: u32 = 0x0147;
-const CBN_SELCHANGE_VALUE: usize = 1;
-const BN_CLICKED_VALUE: u32 = 0;
 const FIXTURE_TIMER_ID: usize = 1;
 const TRAY_RETRY_TIMER_ID: usize = 2;
-const TBM_GETPOS: u32 = WM_USER;
+const GLASS_TIMER_ID: usize = 3;
 const TRAY_UNAVAILABLE: &str = "托盘图标暂不可用，可从浮窗底部退出。";
+
+// 面板尺寸（DIP）。
+const SETTINGS_WIDTH: i32 = 700;
+/// OpenAI 布局的高度；DSH 布局少一行。
+const SETTINGS_HEIGHT: i32 = 520;
+const HISTORY_WIDTH: i32 = 900;
+const HISTORY_HEIGHT: i32 = 558;
+const DETAIL_WIDTH: i32 = 700;
+const DETAIL_HEIGHT: i32 = 524;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -203,7 +238,8 @@ struct Fonts {
     small: HFONT,
     body: HFONT,
     strong: HFONT,
-    chinese: HFONT,
+    /// 输入框里的文字：中文用微软雅黑，稍加粗，16px 下更清楚。
+    field: HFONT,
     overlay: HFONT,
     card_source: HFONT,
     card_translation: HFONT,
@@ -231,65 +267,21 @@ impl Fonts {
             )
         };
         Self {
-            small: make(scale(13), 400, w!("Segoe UI")),
-            body: make(scale(15), 400, w!("Segoe UI")),
-            strong: make(scale(16), 600, w!("Segoe UI")),
-            chinese: make(scale(16), 400, w!("Microsoft YaHei UI")),
+            small: make(scale(14), 400, w!("Segoe UI")),
+            body: make(scale(16), 400, w!("Segoe UI")),
+            strong: make(scale(17), 600, w!("Segoe UI")),
+            field: make(scale(16), 500, w!("Microsoft YaHei UI")),
             overlay: make(scale(21), 700, w!("Microsoft YaHei UI")),
-            card_source: make(scale(15), 400, w!("Segoe UI")),
-            card_translation: make(scale(16), 500, w!("Microsoft YaHei UI")),
+            card_source: make(scale(16), 400, w!("Segoe UI")),
+            card_translation: make(scale(17), 500, w!("Microsoft YaHei UI")),
         }
     }
 
     unsafe fn destroy(&self) {
-        for f in [self.small, self.body, self.strong, self.chinese, self.overlay, self.card_source, self.card_translation] {
+        for f in [self.small, self.body, self.strong, self.field, self.overlay, self.card_source, self.card_translation] {
             let _ = DeleteObject(HGDIOBJ(f.0));
         }
     }
-}
-
-#[derive(Default)]
-struct SettingsControls {
-    backend: HWND,
-    mode: HWND,
-    base_url: HWND,
-    api_key: HWND,
-    model: HWND,
-    reasoning: HWND,
-    timeout: HWND,
-    hotkey: HWND,
-    data_path: HWND,
-    save: HWND,
-    cancel: HWND,
-    open_data: HWND,
-    dsh_connect: HWND,
-    dsh_new: HWND,
-    dsh_status: HWND,
-    transparency: HWND,
-    transparency_label: HWND,
-    openai_labels: [HWND; 4],
-    dsh_label: HWND,
-    shared_rows: Vec<(HWND, i32)>,
-}
-
-#[derive(Default)]
-struct HistoryControls {
-    search: HWND,
-    search_button: HWND,
-    list: HWND,
-    open: HWND,
-    copy: HWND,
-    close: HWND,
-    status: HWND,
-}
-
-#[derive(Default)]
-struct DetailControls {
-    time: HWND,
-    source: HWND,
-    translation: HWND,
-    copy: HWND,
-    close: HWND,
 }
 
 struct App {
@@ -307,10 +299,15 @@ struct App {
     detail: HWND,
     overlay: HWND,
     card: card::Card,
+    profile: glass::Profile,
     last_selection: Option<RECT>,
-    settings_controls: SettingsControls,
-    history_controls: HistoryControls,
-    detail_controls: DetailControls,
+    settings_dialog: Option<dialog::Dialog>,
+    history_dialog: Option<dialog::Dialog>,
+    detail_dialog: Option<dialog::Dialog>,
+    /// 设置面板关闭时是否已经保存（没保存就按配置还原外观预览）。
+    settings_saved: bool,
+    /// 样例渲染模式下的历史数据（不读写真实数据库）。
+    fixture_history: Option<Vec<Entry>>,
     hotkey: Option<Hotkey>,
     taskbar_created: u32,
     tray_added: bool,
@@ -345,33 +342,92 @@ impl App {
         scale_px(self.dpi, v)
     }
 
+    /// 当前浮窗里是否有一条成功的翻译结果（查询开始时清空，出结果时写入）。
+    fn has_current_translation(&self) -> bool {
+        self.last_success.is_some()
+    }
+
+    fn look(&self) -> card::Look {
+        card::Look {
+            appearance: self.profile.appearance,
+            tier: self.profile.tier(),
+            low_gamut: self.profile.low_gamut(),
+        }
+    }
+
+    fn dialog_fonts(&self) -> [HFONT; 4] {
+        [self.fonts.small, self.fonts.body, self.fonts.strong, self.fonts.field]
+    }
+
+    /// 外观变化后，让浮窗和已打开的对话框都用上新的外观。
+    unsafe fn apply_look(&mut self) {
+        let look = self.look();
+        self.card.set_look(look);
+        self.card.invalidate();
+        let _ = self.render_card(None);
+        for dialog in [
+            self.settings_dialog.as_mut(),
+            self.history_dialog.as_mut(),
+            self.detail_dialog.as_mut(),
+        ] {
+            if let Some(dialog) = dialog {
+                dialog.set_look(look);
+            }
+        }
+    }
+
+    /// 按配置重建外观档位（设置保存或取消后调用）。
+    unsafe fn reload_profile(&mut self) {
+        self.profile = glass::Profile::new(
+            Quality::parse(&self.config.glass_quality),
+            AppearanceSetting::parse(&self.config.appearance),
+        );
+        self.card.transparency = self.config.transparency;
+        self.apply_look();
+    }
+
+    unsafe fn sync_looks(&mut self) {
+        if self.profile.sync_system_appearance() {
+            self.apply_look();
+        }
+    }
+
     unsafe fn render_card(&mut self, target: Option<HDC>) -> windows::core::Result<()> {
-        self.card.render(
-            self.main, target, self.dpi,
-            [self.fonts.small, self.fonts.card_source, self.fonts.card_translation],
-        )?;
+        let fonts = [self.fonts.small, self.fonts.card_source, self.fonts.card_translation];
+        self.card.set_look(self.look());
+        self.card.render(self.main, target, self.dpi, fonts)?;
         if target.is_none() && IsWindowVisible(self.main).as_bool() {
             let mut rect = RECT::default();
             GetWindowRect(self.main, &mut rect)?;
             let POINT { x, y } = self.card_position(rect);
             if (x, y) != (rect.left, rect.top) {
                 SetWindowPos(self.main, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER)?;
+                // 位置变了，背景要按新位置重新抓取。
+                self.card.render(self.main, None, self.dpi, fonts)?;
             }
         }
         Ok(())
     }
 
     unsafe fn card_position(&self, rect: RECT) -> POINT {
+        let m = self.card.margin;
+        let panel = RECT {
+            left: rect.left + m,
+            top: rect.top + m,
+            right: rect.right - m,
+            bottom: rect.bottom - m,
+        };
         if let Some(selection) = self.last_selection {
             let monitor = MonitorFromRect(&selection, MONITOR_DEFAULTTONEAREST);
             let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
             if GetMonitorInfoW(monitor, &mut info).as_bool() {
-                return card::avoid(selection, rect, info.rcWork, self.s(12));
+                let at = card::avoid(selection, panel, info.rcWork, self.s(14));
+                return POINT { x: at.x - m, y: at.y - m };
             }
         }
-        let (mut x, mut y) = (rect.left, rect.top);
-        clamp_window_position(&mut x, &mut y, rect.right - rect.left, rect.bottom - rect.top);
-        POINT { x, y }
+        let (mut x, mut y) = (panel.left, panel.top);
+        clamp_window_position(&mut x, &mut y, panel.right - panel.left, panel.bottom - panel.top);
+        POINT { x: x - m, y: y - m }
     }
 
     unsafe fn set_status(&mut self, text: &str) {
@@ -407,6 +463,7 @@ impl App {
             );
             let _ = SetWindowPos(self.main, HWND_TOPMOST, x, y, 0, 0, flags);
         }
+        let _ = SetTimer(self.main, GLASS_TIMER_ID, 400, None);
         let _ = ShowWindow(self.main, if activate { SW_SHOW } else { SW_SHOWNOACTIVATE });
         if activate {
             let _ = SetForegroundWindow(self.main);
@@ -414,6 +471,7 @@ impl App {
     }
 
     unsafe fn hide_result(&self) {
+        let _ = KillTimer(self.main, GLASS_TIMER_ID);
         let _ = ShowWindow(self.main, SW_HIDE);
     }
 
@@ -435,8 +493,9 @@ impl App {
 
     unsafe fn open_settings(&mut self) {
         if !self.settings.0.is_null() {
-            let _ = ShowWindow(self.settings, SW_SHOWNORMAL);
-            let _ = SetForegroundWindow(self.settings);
+            if let Some(dialog) = self.settings_dialog.as_mut() {
+                dialog.show(true);
+            }
             return;
         }
         if let Err(e) = create_settings_window(self) {
@@ -447,8 +506,9 @@ impl App {
     unsafe fn open_history(&mut self) {
         if !self.history.0.is_null() {
             refresh_history(self);
-            let _ = ShowWindow(self.history, SW_SHOWNORMAL);
-            let _ = SetForegroundWindow(self.history);
+            if let Some(dialog) = self.history_dialog.as_mut() {
+                dialog.show(true);
+            }
             return;
         }
         if let Err(e) = create_history_window(self) {
@@ -467,29 +527,11 @@ impl App {
     }
 }
 
-unsafe fn set_text(hwnd: HWND, text: &str) {
-    let wide = util::to_wide(text);
-    let _ = SetWindowTextW(hwnd, PCWSTR(wide.as_ptr()));
-}
-
 unsafe fn get_text(hwnd: HWND) -> String {
     let len = GetWindowTextLengthW(hwnd).max(0) as usize;
     let mut buf = vec![0u16; len + 1];
     let n = GetWindowTextW(hwnd, &mut buf).max(0) as usize;
     String::from_utf16_lossy(&buf[..n])
-}
-
-unsafe fn apply_font(hwnd: HWND, font: HFONT) {
-    SendMessageW(
-        hwnd,
-        WM_SETFONT_VALUE,
-        WPARAM(font.0 as usize),
-        LPARAM(1),
-    );
-}
-
-unsafe fn hmenu_id(id: usize) -> HMENU {
-    HMENU(id as *mut c_void)
 }
 
 fn message_box(hwnd: HWND, text: &str, extra: MESSAGEBOX_STYLE) {
@@ -505,54 +547,8 @@ fn message_box(hwnd: HWND, text: &str, extra: MESSAGEBOX_STYLE) {
     }
 }
 
-unsafe fn create_control(
-    parent: HWND,
-    class: PCWSTR,
-    text: &str,
-    style: WINDOW_STYLE,
-    exstyle: WINDOW_EX_STYLE,
-    id: usize,
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
-    hinstance: HINSTANCE,
-    font: HFONT,
-) -> Result<HWND, String> {
-    let text_w = util::to_wide(text);
-    let hwnd = CreateWindowExW(
-        exstyle,
-        class,
-        PCWSTR(text_w.as_ptr()),
-        style,
-        x,
-        y,
-        w,
-        h,
-        parent,
-        hmenu_id(id),
-        hinstance,
-        None,
-    )
-    .map_err(|e| format!("创建控件失败：{e}"))?;
-    apply_font(hwnd, font);
-    Ok(hwnd)
-}
-
-unsafe fn style_with(base: WINDOW_STYLE, bits: u32) -> WINDOW_STYLE {
-    WINDOW_STYLE(base.0 | bits)
-}
-
 fn run_app(mode: AppMode, log_level: Level) -> Result<(), String> {
     unsafe {
-        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        let icc = INITCOMMONCONTROLSEX {
-            dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
-            dwICC: windows::Win32::UI::Controls::INITCOMMONCONTROLSEX_ICC(
-                ICC_LISTVIEW_CLASSES.0 | ICC_STANDARD_CLASSES.0 | ICC_BAR_CLASSES.0,
-            ),
-        };
-        let _ = InitCommonControlsEx(&icc);
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2).ok();
 
         let is_normal = matches!(mode, AppMode::Normal { .. });
@@ -605,6 +601,7 @@ fn run_app(mode: AppMode, log_level: Level) -> Result<(), String> {
             icon,
             cursor,
             HBRUSH((COLOR_WINDOW.0 as isize + 1) as *mut c_void),
+            WNDCLASS_STYLES(0),
             hinstance,
         )?;
         register_class(
@@ -613,14 +610,17 @@ fn run_app(mode: AppMode, log_level: Level) -> Result<(), String> {
             icon,
             LoadCursorW(None, IDC_CROSS).unwrap_or_default(),
             HBRUSH(GetStockObject(BLACK_BRUSH).0),
+            WNDCLASS_STYLES(0),
             hinstance,
         )?;
+        // 三个对话框要接收双击（历史列表双击打开详情），必须带 CS_DBLCLKS。
         register_class(
             w!("ScreenWordSettings"),
             Some(settings_wndproc),
             icon,
             cursor,
             HBRUSH((COLOR_WINDOW.0 as isize + 1) as *mut c_void),
+            CS_DBLCLKS,
             hinstance,
         )?;
         register_class(
@@ -629,6 +629,7 @@ fn run_app(mode: AppMode, log_level: Level) -> Result<(), String> {
             icon,
             cursor,
             HBRUSH((COLOR_WINDOW.0 as isize + 1) as *mut c_void),
+            CS_DBLCLKS,
             hinstance,
         )?;
         register_class(
@@ -637,6 +638,7 @@ fn run_app(mode: AppMode, log_level: Level) -> Result<(), String> {
             icon,
             cursor,
             HBRUSH((COLOR_WINDOW.0 as isize + 1) as *mut c_void),
+            CS_DBLCLKS,
             hinstance,
         )?;
 
@@ -647,6 +649,25 @@ fn run_app(mode: AppMode, log_level: Level) -> Result<(), String> {
         let dsh_status = dsh_idle_status(&paths);
 
         let transparency = config.transparency;
+        let profile = glass::Profile::new(
+            Quality::parse(&config.glass_quality),
+            AppearanceSetting::parse(&config.appearance),
+        );
+        logging::info(0, &format!("display {}", profile.display.describe()));
+        let fixture_history = initial_fixture.as_ref().map(|fixture| {
+            fixture
+                .history
+                .iter()
+                .enumerate()
+                .map(|(index, row)| Entry {
+                    id: index as i64,
+                    source: row.source.clone(),
+                    translation: row.translation.clone(),
+                    created_at: 0,
+                    time_text: row.time_text.clone(),
+                })
+                .collect::<Vec<_>>()
+        });
         let app = Box::new(App {
             hinstance,
             icon,
@@ -662,10 +683,13 @@ fn run_app(mode: AppMode, log_level: Level) -> Result<(), String> {
             detail: HWND::default(),
             overlay: HWND::default(),
             card: card::Card::default(),
+            profile,
             last_selection: None,
-            settings_controls: SettingsControls::default(),
-            history_controls: HistoryControls::default(),
-            detail_controls: DetailControls::default(),
+            settings_dialog: None,
+            history_dialog: None,
+            detail_dialog: None,
+            settings_saved: false,
+            fixture_history,
             hotkey: None,
             taskbar_created: if is_normal {
                 RegisterWindowMessageW(w!("TaskbarCreated"))
@@ -704,10 +728,30 @@ fn run_app(mode: AppMode, log_level: Level) -> Result<(), String> {
         if let Some(fixture) = initial_fixture {
             (*app_ptr).set_status(&fixture.status);
             (*app_ptr).set_result(&fixture.source, fixture.display_translation());
-            if fixture_window == WindowKind::Settings {
-                create_settings_window(&mut *app_ptr)?;
-            } else {
-                (*app_ptr).show_result(false);
+            match fixture_window {
+                WindowKind::Settings => create_settings_window(&mut *app_ptr)?,
+                WindowKind::History => create_history_window(&mut *app_ptr)?,
+                WindowKind::Detail => {
+                    let entry = fixture.detail.map(|row| Entry {
+                        id: 0,
+                        source: row.source,
+                        translation: row.translation,
+                        created_at: 0,
+                        time_text: row.time_text,
+                    });
+                    let entry = match entry {
+                        Some(entry) => entry,
+                        None => (*app_ptr)
+                            .fixture_history
+                            .as_ref()
+                            .and_then(|rows| rows.first().cloned())
+                            .ok_or_else(|| {
+                                "样例缺少 detail 或 history 字段，无法渲染记录窗口。".to_string()
+                            })?,
+                    };
+                    create_detail_window(&mut *app_ptr, entry)?;
+                }
+                WindowKind::Result => (*app_ptr).show_result(false),
             }
             if SetTimer(main, FIXTURE_TIMER_ID, 450, None) == 0 {
                 (*app_ptr).fixture_error = Some("无法启动样例渲染计时器。".to_string());
@@ -757,11 +801,12 @@ fn run_app(mode: AppMode, log_level: Level) -> Result<(), String> {
         let fixture_mode = (*app_ptr).fixture_out.is_some();
         let fixture_error = (*app_ptr).fixture_error.clone();
         let app = Box::from_raw(app_ptr);
-        if fixture_mode && !app.settings.0.is_null() {
-            let _ = DestroyWindow(app.settings);
-        }
-        if fixture_mode && !app.main.0.is_null() {
-            let _ = DestroyWindow(app.main);
+        if fixture_mode {
+            for hwnd in [app.settings, app.history, app.detail, app.main] {
+                if !hwnd.0.is_null() {
+                    let _ = DestroyWindow(hwnd);
+                }
+            }
         }
         app.fonts.destroy();
         logging::info(0, "app_exit");
@@ -781,10 +826,11 @@ unsafe fn register_class(
     icon: HICON,
     cursor: HCURSOR,
     background: HBRUSH,
+    style: WNDCLASS_STYLES,
     hinstance: HINSTANCE,
 ) -> Result<(), String> {
     let wc = WNDCLASSW {
-        style: WNDCLASS_STYLES(0),
+        style,
         lpfnWndProc: proc,
         cbClsExtra: 0,
         cbWndExtra: 0,
@@ -861,27 +907,6 @@ fn clamp_window_position(x: &mut i32, y: &mut i32, w: i32, h: i32) {
         *x = (*x).max(vx).min(max_x.max(vx));
         *y = (*y).max(vy).min(max_y.max(vy));
     }
-}
-
-impl Fonts {
-    fn clone_ref(&self) -> FontRefs {
-        FontRefs {
-            small: self.small,
-            body: self.body,
-            strong: self.strong,
-            chinese: self.chinese,
-            overlay: self.overlay,
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-struct FontRefs {
-    small: HFONT,
-    body: HFONT,
-    strong: HFONT,
-    chinese: HFONT,
-    overlay: HFONT,
 }
 
 unsafe fn set_initial_text(app: &mut App) {
@@ -1040,7 +1065,7 @@ unsafe fn show_card_menu(app: &App) {
     let _ = GetWindowRect(app.main, &mut rect);
     let choice = TrackPopupMenu(
         menu, TPM_RIGHTALIGN | TPM_RETURNCMD | TPM_NONOTIFY,
-        rect.right - app.s(8), rect.top + app.s(card::HEADER), 0, app.main, None,
+        rect.right - app.card.margin - app.s(8), rect.top + app.card.margin + app.s(card::HEADER), 0, app.main, None,
     );
     let _ = DestroyMenu(menu);
     if choice.0 != 0 {
@@ -1618,54 +1643,46 @@ fn dsh_idle_status(paths: &Paths) -> String {
     }
 }
 
-unsafe fn selected_backend(controls: &SettingsControls) -> Backend {
-    match SendMessageW(controls.backend, CB_GETCURSEL_VALUE, WPARAM(0), LPARAM(0)).0 {
+unsafe fn selected_backend(app: &App) -> Backend {
+    match app.settings_dialog.as_ref().map(|d| d.segmented(ID_SET_BACKEND)).unwrap_or(0) {
         1 => Backend::Dsh,
         _ => Backend::OpenAi,
     }
 }
 
-unsafe fn refresh_backend_controls(app: &App) {
-    let sc = &app.settings_controls;
-    let local = selected_backend(sc) == Backend::Dsh;
-    for control in [sc.dsh_connect, sc.dsh_new] {
-        let _ = EnableWindow(control, local && !app.dsh_busy && !app.busy);
-    }
-    set_text(sc.dsh_status, &app.dsh_status);
+unsafe fn refresh_backend_controls(app: &mut App) {
+    let enabled = selected_backend(app) == Backend::Dsh && !app.dsh_busy && !app.busy;
+    let status = app.dsh_status.clone();
+    let Some(dlg) = app.settings_dialog.as_mut() else {
+        return;
+    };
+    dlg.set_enabled(ID_SET_DSH_CONNECT, enabled);
+    dlg.set_enabled(ID_SET_DSH_NEW, enabled);
+    dlg.set_text(ID_SET_DSH_STATUS, &status);
 }
 
-unsafe fn layout_settings(app: &App) {
-    let sc = &app.settings_controls;
-    let local = selected_backend(sc) == Backend::Dsh;
-    for control in sc.openai_labels.into_iter().chain([sc.base_url, sc.api_key, sc.model, sc.reasoning]) {
-        let _ = ShowWindow(control, if local { SW_HIDE } else { SW_SHOWNA });
+/// 设置面板的布局：OpenAI 与 DSH 两套行按后端切换，面板高度随之变化。
+unsafe fn layout_settings(app: &mut App) {
+    let local = selected_backend(app) == Backend::Dsh;
+    let offset = if local { -SETTINGS_ROW_PITCH } else { 0 };
+    let Some(dlg) = app.settings_dialog.as_mut() else {
+        return;
+    };
+    for &(id, ..) in SETTINGS_OPENAI_LAYOUT {
+        dlg.set_visible(id, !local);
     }
-    for control in [sc.dsh_label, sc.dsh_connect, sc.dsh_new, sc.dsh_status] {
-        let _ = ShowWindow(control, if local { SW_SHOWNA } else { SW_HIDE });
+    for &(id, ..) in SETTINGS_DSH_LAYOUT {
+        dlg.set_visible(id, local);
     }
-    let offset = if local { -34 } else { 0 };
-    for &(control, y) in &sc.shared_rows {
-        let mut rect = RECT::default();
-        let _ = GetWindowRect(control, &mut rect);
-        let mut point = POINT { x: rect.left, y: rect.top };
-        let _ = ScreenToClient(app.settings, &mut point);
-        let _ = SetWindowPos(control, None, point.x, app.s(y + offset), 0, 0,
-            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    for &(id, left, top, right, bottom) in SETTINGS_SHARED_LAYOUT {
+        dlg.set_rect(id, RECT { left, top: top + offset, right, bottom: bottom + offset });
     }
-    let mut bounds = RECT::default();
-    let mut client = RECT::default();
-    let _ = GetWindowRect(app.settings, &mut bounds);
-    let _ = GetClientRect(app.settings, &mut client);
-    let width = bounds.right - bounds.left;
-    let height = bounds.bottom - bounds.top - client.bottom + app.s(443 + offset);
-    let (mut x, mut y) = (bounds.left, bounds.top);
-    clamp_window_position(&mut x, &mut y, width, height);
-    let _ = SetWindowPos(app.settings, None, x, y, width, height, SWP_NOZORDER | SWP_NOACTIVATE);
+    dlg.set_size(SETTINGS_WIDTH, SETTINGS_HEIGHT + offset);
     refresh_backend_controls(app);
 }
 
 unsafe fn connect_dsh(app: &mut App, new: bool) {
-    if app.dsh_busy || app.busy || selected_backend(&app.settings_controls) != Backend::Dsh {
+    if app.dsh_busy || app.busy || selected_backend(app) != Backend::Dsh {
         return;
     }
     app.dsh_busy = true;
@@ -1685,204 +1702,255 @@ unsafe fn connect_dsh(app: &mut App, new: bool) {
     });
 }
 
-unsafe fn create_settings_window(app: &mut App) -> Result<(), String> {
-    let width = app.s(632);
-    let height = app.s(443);
-    let exstyle = WS_EX_TOPMOST | WS_EX_TOOLWINDOW;
-    let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
-    let mut rc = RECT {
-        left: 0,
-        top: 0,
-        right: width,
-        bottom: height,
-    };
-    AdjustWindowRectEx(&mut rc, style, false, exstyle)
-        .map_err(|e| format!("计算设置窗口尺寸失败：{e}"))?;
-    let ow = rc.right - rc.left;
-    let oh = rc.bottom - rc.top;
-    let x = (GetSystemMetrics(SM_CXSCREEN) - ow) / 2;
-    let y = (GetSystemMetrics(SM_CYSCREEN) - oh) / 2;
-    let hwnd = CreateWindowExW(
-        exstyle,
-        w!("ScreenWordSettings"),
-        w!("ScreenWord 设置"),
-        style,
-        x,
-        y,
-        ow,
-        oh,
-        HWND::default(),
-        HMENU::default(),
-        app.hinstance,
-        Some(app as *mut App as *const c_void),
-    )
-    .map_err(|e| format!("创建设置窗口失败：{e}"))?;
-    theme::title(hwnd);
-    app.settings = hwnd;
-    app.settings_controls = SettingsControls::default();
-    create_settings_controls(app)?;
-    if app.fixture_out.is_some() {
-        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-    } else {
-        let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
-        let _ = SetForegroundWindow(hwnd);
+/// 设置面板的布局表：(控件 id, 左, 上, 右, 下)，单位 DIP。
+/// 固定行不随布局变化；OpenAI / DSH 两套行按后端二选一；其余行在 DSH 布局下整体上移一行。
+const SETTINGS_ROW_PITCH: i32 = 34;
+const SETTINGS_FIXED_LAYOUT: &[(usize, i32, i32, i32, i32)] = &[
+    (ID_SET_SEC_MODEL, 24, 56, 676, 78),
+    (ID_SET_LBL_BACKEND, 24, 86, 142, 114),
+    (ID_SET_BACKEND, 150, 86, 400, 114),
+    (ID_SET_LBL_MODE, 420, 86, 500, 114),
+    (ID_SET_MODE, 510, 86, 676, 114),
+];
+const SETTINGS_OPENAI_LAYOUT: &[(usize, i32, i32, i32, i32)] = &[
+    (ID_SET_LBL_BASE_URL, 24, 120, 142, 148),
+    (ID_SET_BASE_URL, 150, 120, 676, 148),
+    (ID_SET_LBL_API_KEY, 24, 154, 142, 182),
+    (ID_SET_API_KEY, 150, 154, 676, 182),
+    (ID_SET_LBL_MODEL, 24, 188, 142, 216),
+    (ID_SET_MODEL, 150, 188, 300, 216),
+    (ID_SET_LBL_REASONING, 316, 188, 400, 216),
+    (ID_SET_REASONING, 404, 188, 676, 216),
+];
+const SETTINGS_DSH_LAYOUT: &[(usize, i32, i32, i32, i32)] = &[
+    (ID_SET_LBL_DSH, 24, 120, 142, 148),
+    (ID_SET_DSH_CONNECT, 150, 120, 250, 148),
+    (ID_SET_DSH_NEW, 262, 120, 358, 148),
+    (ID_SET_DSH_STATUS, 150, 154, 676, 182),
+];
+const SETTINGS_SHARED_LAYOUT: &[(usize, i32, i32, i32, i32)] = &[
+    (ID_SET_SEC_LOOK, 24, 226, 676, 248),
+    (ID_SET_LBL_TRANSPARENCY, 24, 256, 142, 284),
+    (ID_SET_TRANSPARENCY, 150, 256, 400, 284),
+    (ID_SET_TRANSPARENCY_LABEL, 412, 256, 470, 284),
+    (ID_SET_LBL_APPEARANCE, 24, 290, 142, 318),
+    (ID_SET_APPEARANCE, 150, 290, 400, 318),
+    (ID_SET_LBL_QUALITY, 24, 324, 142, 352),
+    (ID_SET_QUALITY, 150, 324, 470, 352),
+    (ID_SET_TIER_HINT, 482, 324, 676, 352),
+    (ID_SET_LBL_HOTKEY, 24, 358, 142, 386),
+    (ID_SET_HOTKEY, 150, 358, 306, 386),
+    (ID_SET_LBL_TIMEOUT, 330, 358, 410, 386),
+    (ID_SET_TIMEOUT, 420, 358, 496, 386),
+    (ID_SET_LBL_SECONDS, 506, 358, 540, 386),
+    (ID_SET_SEC_DATA, 24, 396, 676, 418),
+    (ID_SET_LBL_DATA, 24, 426, 142, 454),
+    (ID_SET_DATA_PATH, 150, 426, 560, 454),
+    (ID_SET_OPEN_DATA, 572, 424, 676, 456),
+    (ID_SET_SAVE, 484, 468, 576, 500),
+    (ID_SET_CANCEL, 584, 468, 676, 500),
+];
+
+fn settings_rect(id: usize) -> RECT {
+    for table in [
+        SETTINGS_FIXED_LAYOUT,
+        SETTINGS_OPENAI_LAYOUT,
+        SETTINGS_DSH_LAYOUT,
+        SETTINGS_SHARED_LAYOUT,
+    ] {
+        if let Some(&(_, left, top, right, bottom)) = table.iter().find(|row| row.0 == id) {
+            return RECT { left, top, right, bottom };
+        }
     }
-    Ok(())
+    RECT { left: 0, top: 0, right: 10, bottom: 10 }
 }
 
-unsafe fn create_settings_controls(app: &mut App) -> Result<(), String> {
-    let parent = app.settings;
-    let h = app.hinstance;
-    let dpi = app.dpi;
-    let s = move |v: i32| scale_px(dpi, v);
-    let base = style_with(WS_CHILD, WS_VISIBLE.0);
-    let label_style = style_with(base, 0);
-    let edit_style = style_with(base | WS_TABSTOP, 0);
-    let button_style = style_with(base, BS_OWNERDRAW as u32 | WS_TABSTOP.0);
-    let f = app.fonts.clone_ref();
+fn push_settings_item(dlg: &mut dialog::Dialog, mut item: dialog::Item) {
+    item.rect = settings_rect(item.id);
+    dlg.push(item);
+}
 
-    let section = |parent: HWND, text: &str, x: i32, y: i32| -> Result<HWND, String> {
-        create_control(
-            parent, w!("STATIC"), text, label_style, WINDOW_EX_STYLE(0), 0,
-            x, y, s(500), s(24), h, f.strong,
-        )
-    };
-    let label = |parent: HWND, text: &str, x: i32, y: i32, w: i32| -> Result<HWND, String> {
-        create_control(
-            parent, w!("STATIC"), text, label_style, WINDOW_EX_STYLE(0), 0,
-            x, y, w, s(24), h, f.body,
-        )
-    };
-    let hint = |parent: HWND, text: &str, x: i32, y: i32, w: i32| -> Result<HWND, String> {
-        create_control(
-            parent, w!("STATIC"), text, label_style, WINDOW_EX_STYLE(0), 0,
-            x, y, w, s(36), h, f.small,
-        )
-    };
-    let edit = |parent: HWND, text: &str, x: i32, y: i32, w: i32, ex: WINDOW_EX_STYLE, extra: u32| -> Result<HWND, String> {
-        create_control(
-            parent, w!("EDIT"), text, style_with(edit_style, WS_BORDER.0 | extra), ex,
-            0, x, y, w, s(26), h, f.body,
-        )
-    };
+unsafe fn add_settings_field(
+    dlg: &mut dialog::Dialog,
+    id: usize,
+    text: &str,
+    password: bool,
+    readonly: bool,
+) -> Result<(), String> {
+    let rect = settings_rect(id);
+    dlg.add_field(id, rect, text, password, readonly, false).map(|_| ())
+}
 
-    let combo_style = style_with(
-        base | WS_TABSTOP | WS_VSCROLL,
-        (CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS) as u32,
+fn tier_label(tier: Tier, low_gamut: bool) -> String {
+    let name = match tier {
+        Tier::High => "完整效果",
+        Tier::Medium => "精简效果",
+        Tier::Low => "低质屏模式",
+        Tier::Off => "已关闭",
+    };
+    if low_gamut && tier != Tier::Off {
+        format!("当前：{name} · 低色域屏")
+    } else {
+        format!("当前：{name}")
+    }
+}
+
+unsafe fn create_settings_window(app: &mut App) -> Result<(), String> {
+    use dialog::{Item, Role};
+    let mut dlg = dialog::Dialog::new(
+        app.hinstance,
+        app.dpi,
+        app.dialog_fonts(),
+        app.look(),
+        app.config.transparency,
     );
-    let combo = |choices: &[&str], selected: usize, id, x, y, width| -> Result<HWND, String> {
-        let control = create_control(
-            parent, w!("COMBOBOX"), "", combo_style, WINDOW_EX_STYLE(0), id,
-            s(x), s(y), s(width), s(180), h, f.body,
-        )?;
-        for choice in choices {
-            let text = util::to_wide(choice);
-            SendMessageW(control, CB_ADDSTRING_VALUE, WPARAM(0), LPARAM(text.as_ptr() as isize));
-        }
-        for item in [0, usize::MAX] {
-            SendMessageW(control, CB_SETITEMHEIGHT, WPARAM(item), LPARAM(s(24) as isize));
-        }
-        SendMessageW(control, CB_SETCURSEL_VALUE, WPARAM(selected), LPARAM(0));
-        Ok(control)
-    };
-    let button = |text, id, x, y, width| {
-        create_control(parent, w!("BUTTON"), text, button_style, WINDOW_EX_STYLE(0), id,
-            s(x), s(y), s(width), s(30), h, f.body)
-    };
+    dlg.create(
+        w!("ScreenWordSettings"),
+        "ScreenWord 设置",
+        SETTINGS_WIDTH,
+        SETTINGS_HEIGHT,
+        app as *mut App as *const c_void,
+    )?;
+    app.settings = dlg.hwnd;
+    app.settings_saved = false;
 
-    section(parent, "模型与识别", s(24), s(16))?;
-    label(parent, "模型后端", s(24), s(52), s(110))?;
-    let backend = combo(
-        &["OpenAI 兼容", "本地 DSH"], usize::from(app.config.backend == Backend::Dsh),
-        ID_SET_BACKEND, 142, 49, 165,
-    )?;
-    app.settings_controls.backend = backend;
-    label(parent, "识别方式", s(330), s(52), s(78))?;
-    app.settings_controls.mode = combo(
-        &["OCR 文本", "原始截图"], usize::from(app.config.is_image_mode()), 0, 416, 49, 192,
-    )?;
-
-    let openai_labels = [
-        label(parent, "Base URL", s(24), s(88), s(110))?,
-        label(parent, "API Key", s(24), s(122), s(110))?,
-        label(parent, "模型", s(24), s(157), s(110))?,
-        label(parent, "推理强度", s(389), s(157), s(82))?,
-    ];
-    app.settings_controls.openai_labels = openai_labels;
-    app.settings_controls.base_url = edit(parent, &app.config.base_url, s(142), s(85), s(466), WINDOW_EX_STYLE(0), ES_AUTOHSCROLL as u32)?;
-    app.settings_controls.api_key = edit(
-        parent, &app.config.api_key, s(142), s(119), s(466),
-        WINDOW_EX_STYLE(0), (ES_PASSWORD | ES_AUTOHSCROLL) as u32,
-    )?;
-    app.settings_controls.model = edit(parent, &app.config.model, s(142), s(154), s(225), WINDOW_EX_STYLE(0), ES_AUTOHSCROLL as u32)?;
-    let effort = match app.config.reasoning_effort.as_str() {
+    let backend = usize::from(app.config.backend == Backend::Dsh);
+    let mode = usize::from(app.config.is_image_mode());
+    let reasoning = match app.config.reasoning_effort.as_str() {
         "" => 0,
         "low" => 1,
         "high" => 3,
         _ => 2,
     };
-    app.settings_controls.reasoning = combo(&["关闭思考", "low", "medium", "high"], effort, 0, 473, 150, 135)?;
+    let appearance = match app.config.appearance.as_str() {
+        "light" => 1,
+        "dark" => 2,
+        _ => 0,
+    };
+    let quality = match app.config.glass_quality.as_str() {
+        "high" => 1,
+        "medium" => 2,
+        "low" => 3,
+        "off" => 4,
+        _ => 0,
+    };
+    let transparency = app.config.transparency as i32;
+    let tier_hint = tier_label(app.profile.tier(), app.profile.low_gamut());
+    let dsh_status = app.dsh_status.clone();
 
-    app.settings_controls.dsh_label = label(parent, "DSH 对话", s(24), s(88), s(110))?;
-    app.settings_controls.dsh_connect = button("连接 DSH", ID_SET_DSH_CONNECT, 142, 84, 101)?;
-    app.settings_controls.dsh_new = button("新建对话", ID_SET_DSH_NEW, 251, 84, 96)?;
-    app.settings_controls.dsh_status = hint(parent, "", s(142), s(121), s(466))?;
+    // 按 Tab 顺序逐项加入：纯文字项不进焦点序列。
+    push_settings_item(&mut dlg, Item::text(ID_SET_SEC_MODEL, "模型与识别", Role::Section));
+    push_settings_item(&mut dlg, Item::text(ID_SET_LBL_BACKEND, "模型后端", Role::Label));
+    push_settings_item(
+        &mut dlg,
+        Item::segmented(ID_SET_BACKEND, &["OpenAI 兼容", "本地 DSH"], backend, ID_SET_BACKEND),
+    );
+    push_settings_item(&mut dlg, Item::text(ID_SET_LBL_MODE, "识别方式", Role::Label));
+    push_settings_item(
+        &mut dlg,
+        Item::segmented(ID_SET_MODE, &["OCR 文本", "原始截图"], mode, ID_SET_MODE),
+    );
+    push_settings_item(&mut dlg, Item::text(ID_SET_LBL_BASE_URL, "Base URL", Role::Label));
+    add_settings_field(&mut dlg, ID_SET_BASE_URL, &app.config.base_url, false, false)?;
+    push_settings_item(&mut dlg, Item::text(ID_SET_LBL_API_KEY, "API Key", Role::Label));
+    add_settings_field(&mut dlg, ID_SET_API_KEY, &app.config.api_key, true, false)?;
+    push_settings_item(&mut dlg, Item::text(ID_SET_LBL_MODEL, "模型", Role::Label));
+    add_settings_field(&mut dlg, ID_SET_MODEL, &app.config.model, false, false)?;
+    push_settings_item(&mut dlg, Item::text(ID_SET_LBL_REASONING, "推理强度", Role::Label));
+    push_settings_item(
+        &mut dlg,
+        Item::segmented(ID_SET_REASONING, &["关闭", "low", "medium", "high"], reasoning, ID_SET_REASONING),
+    );
+    push_settings_item(&mut dlg, Item::text(ID_SET_LBL_DSH, "DSH 对话", Role::Label));
+    push_settings_item(&mut dlg, Item::button(ID_SET_DSH_CONNECT, "连接 DSH", ID_SET_DSH_CONNECT, false));
+    push_settings_item(&mut dlg, Item::button(ID_SET_DSH_NEW, "新建对话", ID_SET_DSH_NEW, false));
+    push_settings_item(&mut dlg, Item::text(ID_SET_DSH_STATUS, &dsh_status, Role::Hint));
+    push_settings_item(&mut dlg, Item::text(ID_SET_SEC_LOOK, "外观与快捷键", Role::Section));
+    push_settings_item(&mut dlg, Item::text(ID_SET_LBL_TRANSPARENCY, "底板透明度", Role::Label));
+    push_settings_item(
+        &mut dlg,
+        Item::slider(ID_SET_TRANSPARENCY, transparency, 0, 80, ID_SET_TRANSPARENCY),
+    );
+    push_settings_item(
+        &mut dlg,
+        Item::text(ID_SET_TRANSPARENCY_LABEL, &format!("{transparency}%"), Role::Label),
+    );
+    push_settings_item(&mut dlg, Item::text(ID_SET_LBL_APPEARANCE, "外观", Role::Label));
+    push_settings_item(
+        &mut dlg,
+        Item::segmented(ID_SET_APPEARANCE, &["跟随系统", "浅色", "深色"], appearance, ID_SET_APPEARANCE),
+    );
+    push_settings_item(&mut dlg, Item::text(ID_SET_LBL_QUALITY, "玻璃效果", Role::Label));
+    push_settings_item(
+        &mut dlg,
+        Item::segmented(ID_SET_QUALITY, &["自动", "高", "中", "低", "关闭"], quality, ID_SET_QUALITY),
+    );
+    push_settings_item(&mut dlg, Item::text(ID_SET_TIER_HINT, &tier_hint, Role::Hint));
+    push_settings_item(&mut dlg, Item::text(ID_SET_LBL_HOTKEY, "全局热键", Role::Label));
+    add_settings_field(&mut dlg, ID_SET_HOTKEY, &app.config.hotkey, false, false)?;
+    push_settings_item(&mut dlg, Item::text(ID_SET_LBL_TIMEOUT, "请求超时", Role::Label));
+    add_settings_field(&mut dlg, ID_SET_TIMEOUT, &app.config.timeout_secs.to_string(), false, false)?;
+    push_settings_item(&mut dlg, Item::text(ID_SET_LBL_SECONDS, "秒", Role::Label));
+    push_settings_item(&mut dlg, Item::text(ID_SET_SEC_DATA, "数据", Role::Section));
+    push_settings_item(&mut dlg, Item::text(ID_SET_LBL_DATA, "数据目录", Role::Label));
+    add_settings_field(&mut dlg, ID_SET_DATA_PATH, &app.paths.data_dir.to_string_lossy(), false, true)?;
+    push_settings_item(&mut dlg, Item::button(ID_SET_OPEN_DATA, "打开", ID_SET_OPEN_DATA, false));
+    push_settings_item(&mut dlg, Item::button(ID_SET_SAVE, "保存", ID_SET_SAVE, true));
+    push_settings_item(&mut dlg, Item::button(ID_SET_CANCEL, "取消", ID_SET_CANCEL, false));
 
-    let appearance = section(parent, "外观与快捷键", s(24), s(198))?;
-    let slider_label = label(parent, "底板透明度", s(24), s(235), s(110))?;
-    let slider = create_control(
-        parent, w!("msctls_trackbar32"), "", base | WS_TABSTOP, WINDOW_EX_STYLE(0), 0,
-        s(142), s(228), s(235), s(32), h, f.body,
-    )?;
-    SendMessageW(slider, TBM_SETRANGEMAX, WPARAM(1), LPARAM(80));
-    SendMessageW(slider, TBM_SETPOS, WPARAM(1), LPARAM(app.config.transparency as isize));
-    let slider_value = label(parent, &format!("{}%", app.config.transparency), s(390), s(235), s(60))?;
-    app.settings_controls.transparency = slider;
-    app.settings_controls.transparency_label = slider_value;
-    let hotkey_label = label(parent, "全局热键", s(24), s(273), s(110))?;
-    let hotkey = edit(parent, &app.config.hotkey, s(142), s(270), s(155), WINDOW_EX_STYLE(0), 0)?;
-    app.settings_controls.hotkey = hotkey;
-    let timeout_label = label(parent, "请求超时", s(330), s(273), s(80))?;
-    let timeout = edit(parent, &app.config.timeout_secs.to_string(), s(416), s(270), s(76), WINDOW_EX_STYLE(0), 0)?;
-    app.settings_controls.timeout = timeout;
-    let seconds = label(parent, "秒", s(501), s(273), s(36))?;
-
-    let data_section = section(parent, "数据", s(24), s(312))?;
-    let data_label = label(parent, "数据目录", s(24), s(350), s(110))?;
-    let data_path = edit(
-        parent, &app.paths.data_dir.to_string_lossy(), s(142), s(347), s(365), WINDOW_EX_STYLE(0),
-        (ES_READONLY | ES_AUTOHSCROLL) as u32,
-    )?;
-    app.settings_controls.data_path = data_path;
-    let open_data = button("打开", ID_SET_OPEN_DATA, 515, 345, 93)?;
-    app.settings_controls.open_data = open_data;
-
-    let save = button("保存", ID_SET_SAVE, 416, 394, 92)?;
-    let cancel = button("取消", ID_SET_CANCEL, 516, 394, 92)?;
-    app.settings_controls.save = save;
-    app.settings_controls.cancel = cancel;
-    app.settings_controls.shared_rows = vec![
-        (appearance, 198), (slider_label, 235), (slider, 228), (slider_value, 235),
-        (hotkey_label, 273), (hotkey, 270), (timeout_label, 273), (timeout, 270), (seconds, 273),
-        (data_section, 312), (data_label, 350), (data_path, 347), (open_data, 345),
-        (save, 394), (cancel, 394),
-    ];
+    app.settings_dialog = Some(dlg);
     layout_settings(app);
+    let activate = app.fixture_out.is_none();
+    if let Some(dlg) = app.settings_dialog.as_mut() {
+        dlg.show(activate);
+    }
     Ok(())
 }
 
 unsafe fn save_settings(app: &mut App) -> bool {
-    let sc = &app.settings_controls;
-    let base_url = get_text(sc.base_url);
-    let api_key = get_text(sc.api_key);
-    let model = get_text(sc.model);
-    let timeout_text = get_text(sc.timeout);
-    let hotkey_text = get_text(sc.hotkey);
-    let mode_idx = SendMessageW(sc.mode, CB_GETCURSEL_VALUE, WPARAM(0), LPARAM(0)).0;
-    let reasoning_idx = SendMessageW(sc.reasoning, CB_GETCURSEL_VALUE, WPARAM(0), LPARAM(0)).0;
+    let (
+        base_url,
+        api_key,
+        model,
+        timeout_text,
+        hotkey_text,
+        mode_idx,
+        reasoning_idx,
+        appearance_idx,
+        quality_idx,
+        transparency,
+    ) = {
+        let Some(dlg) = app.settings_dialog.as_ref() else {
+            return false;
+        };
+        (
+            get_text(dlg.field(ID_SET_BASE_URL)),
+            get_text(dlg.field(ID_SET_API_KEY)),
+            get_text(dlg.field(ID_SET_MODEL)),
+            get_text(dlg.field(ID_SET_TIMEOUT)),
+            get_text(dlg.field(ID_SET_HOTKEY)),
+            dlg.segmented(ID_SET_MODE),
+            dlg.segmented(ID_SET_REASONING),
+            dlg.segmented(ID_SET_APPEARANCE),
+            dlg.segmented(ID_SET_QUALITY),
+            dlg.slider(ID_SET_TRANSPARENCY) as u8,
+        )
+    };
     let mut cfg = app.config.clone();
-    cfg.backend = selected_backend(sc);
-    cfg.transparency = SendMessageW(sc.transparency, TBM_GETPOS, WPARAM(0), LPARAM(0)).0 as u8;
+    cfg.backend = selected_backend(app);
+    cfg.transparency = transparency;
+    cfg.appearance = match appearance_idx {
+        1 => "light".into(),
+        2 => "dark".into(),
+        _ => "system".into(),
+    };
+    cfg.glass_quality = match quality_idx {
+        1 => "high".into(),
+        2 => "medium".into(),
+        3 => "low".into(),
+        4 => "off".into(),
+        _ => "auto".into(),
+    };
     if cfg.backend != app.config.backend && (app.busy || app.dsh_busy) {
         message_box(app.settings, "等待当前查询或连接完成后，再切换模型后端。", MB_ICONWARNING);
         return false;
@@ -1947,6 +2015,7 @@ unsafe fn save_settings(app: &mut App) -> bool {
         return false;
     }
     app.config = cfg;
+    app.settings_saved = true;
     if switched_to_openai {
         if let Ok(mut client) = app.dsh.try_lock() {
             client.disconnect();
@@ -1972,324 +2041,242 @@ unsafe fn save_settings(app: &mut App) -> bool {
         let _ = DestroyWindow(app.settings);
         app.settings = HWND::default();
     }
+    app.reload_profile();
     app.set_status(&format!("设置已保存。{} 框选英文，松开即查。", app.config.hotkey));
     app.show_result(true);
     true
 }
 
 unsafe fn create_history_window(app: &mut App) -> Result<(), String> {
-    let width = app.s(920);
-    let height = app.s(620);
-    let exstyle = WS_EX_TOPMOST | WS_EX_TOOLWINDOW;
-    let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
-    let mut rc = RECT {
-        left: 0,
-        top: 0,
-        right: width,
-        bottom: height,
-    };
-    AdjustWindowRectEx(&mut rc, style, false, exstyle)
-        .map_err(|e| format!("计算历史窗口尺寸失败：{e}"))?;
-    let ow = rc.right - rc.left;
-    let oh = rc.bottom - rc.top;
-    let x = (GetSystemMetrics(SM_CXSCREEN) - ow) / 2;
-    let y = (GetSystemMetrics(SM_CYSCREEN) - oh) / 2;
-    let hwnd = CreateWindowExW(
-        exstyle,
-        w!("ScreenWordHistory"),
-        w!("ScreenWord 查词历史"),
-        style,
-        x,
-        y,
-        ow,
-        oh,
-        HWND::default(),
-        HMENU::default(),
+    let mut dlg = dialog::Dialog::new(
         app.hinstance,
-        Some(app as *mut App as *const c_void),
-    )
-    .map_err(|e| format!("创建历史窗口失败：{e}"))?;
-    theme::title(hwnd);
-    app.history = hwnd;
-    create_history_controls(app)?;
-    refresh_history(app);
-    let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
-    let _ = SetForegroundWindow(hwnd);
-    Ok(())
-}
-
-unsafe fn create_history_controls(app: &mut App) -> Result<(), String> {
-    let parent = app.history;
-    let h = app.hinstance;
-    let dpi = app.dpi;
-    let s = move |v: i32| scale_px(dpi, v);
-    let base = style_with(WS_CHILD, WS_VISIBLE.0);
-    let f = app.fonts.clone_ref();
-    let edit_style = style_with(base | WS_TABSTOP | WS_BORDER, ES_AUTOHSCROLL as u32);
-    let search = create_control(
-        parent, w!("EDIT"), "", edit_style,
-        WINDOW_EX_STYLE(0), 0, s(22), s(18), s(650), s(28), h, f.body,
-    )?;
-    app.history_controls.search = search;
-    let button_style = style_with(base, BS_OWNERDRAW as u32 | WS_TABSTOP.0);
-    app.history_controls.search_button = create_control(
-        parent, w!("BUTTON"), "搜索", button_style, WINDOW_EX_STYLE(0), ID_HIST_SEARCH,
-        s(682), s(17), s(88), s(30), h, f.body,
-    )?;
-    app.history_controls.status = create_control(
-        parent, w!("STATIC"), "按时间倒序显示。", style_with(base, 0), WINDOW_EX_STYLE(0), 0,
-        s(782), s(22), s(120), s(24), h, f.small,
-    )?;
-    let list_style = style_with(
-        base | WS_BORDER | WS_TABSTOP,
-        LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
+        app.dpi,
+        app.dialog_fonts(),
+        app.look(),
+        app.config.transparency,
     );
-    let list = create_control(
-        parent, w!("SysListView32"), "", list_style, WINDOW_EX_STYLE(0), 0,
-        s(22), s(60), s(876), s(480), h, f.body,
+    dlg.create(
+        w!("ScreenWordHistory"),
+        "ScreenWord 查词历史",
+        HISTORY_WIDTH,
+        HISTORY_HEIGHT,
+        app as *mut App as *const c_void,
     )?;
-    app.history_controls.list = list;
-    SendMessageW(list, LVM_SETBKCOLOR, WPARAM(0), LPARAM(theme::FIELD.0 as isize));
-    SendMessageW(list, LVM_SETTEXTBKCOLOR, WPARAM(0), LPARAM(theme::FIELD.0 as isize));
-    SendMessageW(list, LVM_SETTEXTCOLOR, WPARAM(0), LPARAM(theme::FOREGROUND.0 as isize));
-    let ex = (LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES) as usize;
-    SendMessageW(
-        list,
-        LVM_SETEXTENDEDLISTVIEWSTYLE,
-        WPARAM(ex),
-        LPARAM(ex as isize),
+    app.history = dlg.hwnd;
+    dlg.add_field(
+        ID_HIST_SEARCH_FIELD,
+        RECT { left: 24, top: 60, right: 600, bottom: 90 },
+        "",
+        false,
+        false,
+        false,
+    )?;
+    let mut search = dialog::Item::button(ID_HIST_SEARCH, "搜索", ID_HIST_SEARCH, false);
+    search.rect = RECT { left: 612, top: 58, right: 700, bottom: 92 };
+    dlg.push(search);
+    let mut status = dialog::Item::text(ID_HIST_STATUS, "", dialog::Role::Hint);
+    status.rect = RECT { left: 712, top: 62, right: 876, bottom: 90 };
+    dlg.push(status);
+    let mut list = dialog::Item::list(
+        ID_HIST_LIST,
+        &["查词时间", "英文", "中文释义"],
+        &[172, 280, 358],
+        34,
+        ID_HIST_LIST,
     );
-    let columns: [(&str, i32); 3] = [
-        ("查词时间", s(160)),
-        ("英文", s(300)),
-        ("中文释义", s(400)),
-    ];
-    for (i, (name, width)) in columns.iter().enumerate() {
-        let mut text = util::to_wide(name);
-        let mut col = LVCOLUMNW::default();
-        col.mask = LVCOLUMNW_MASK(LVCF_TEXT.0 | LVCF_WIDTH.0 | LVCF_SUBITEM.0);
-        col.fmt = LVCFMT_LEFT;
-        col.cx = *width;
-        col.pszText = PWSTR(text.as_mut_ptr());
-        col.iSubItem = i as i32;
-        SendMessageW(
-            list,
-            LVM_INSERTCOLUMNW,
-            WPARAM(i),
-            LPARAM(&mut col as *mut _ as isize),
-        );
+    list.rect = RECT { left: 24, top: 104, right: 876, bottom: 480 };
+    dlg.push(list);
+    for (id, text, left, right) in [
+        (ID_HIST_OPEN, "查看", 604, 690),
+        (ID_HIST_COPY, "复制", 698, 784),
+        (ID_HIST_CLOSE, "关闭", 792, 876),
+    ] {
+        let mut button = dialog::Item::button(id, text, id, false);
+        button.rect = RECT { left, top: 500, right, bottom: 534 };
+        dlg.push(button);
     }
-    app.history_controls.open = create_control(
-        parent, w!("BUTTON"), "查看", button_style, WINDOW_EX_STYLE(0), ID_HIST_OPEN,
-        s(620), s(558), s(86), s(34), h, f.body,
-    )?;
-    app.history_controls.copy = create_control(
-        parent, w!("BUTTON"), "复制", button_style, WINDOW_EX_STYLE(0), ID_HIST_COPY,
-        s(714), s(558), s(86), s(34), h, f.body,
-    )?;
-    app.history_controls.close = create_control(
-        parent, w!("BUTTON"), "关闭", button_style, WINDOW_EX_STYLE(0), ID_HIST_CLOSE,
-        s(808), s(558), s(90), s(34), h, f.body,
-    )?;
+    app.history_dialog = Some(dlg);
+    refresh_history(app);
+    let activate = app.fixture_out.is_none();
+    if let Some(dlg) = app.history_dialog.as_mut() {
+        dlg.show(activate);
+    }
     Ok(())
 }
 
 unsafe fn refresh_history(app: &mut App) {
-    let query = get_text(app.history_controls.search);
-    match app.store.list(&query, 500) {
-        Ok(entries) => {
-            app.history_entries = entries;
-            fill_history_list(app);
-            let total = app.store.count().unwrap_or(0);
-            set_text(
-                app.history_controls.status,
-                &format!("显示 {} 条 / 共 {} 条", app.history_entries.len(), total),
-            );
+    let query = match app.history_dialog.as_ref() {
+        Some(dlg) => get_text(dlg.field(ID_HIST_SEARCH_FIELD)),
+        None => return,
+    };
+    let needle = query.trim().to_string();
+    let (entries, total) = match app.fixture_history.clone() {
+        Some(rows) => {
+            let shown = rows
+                .iter()
+                .filter(|entry| {
+                    needle.is_empty()
+                        || entry.source.contains(&needle)
+                        || entry.translation.contains(&needle)
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            (shown, rows.len() as i64)
         }
-        Err(e) => set_text(app.history_controls.status, &format!("读取失败：{e}")),
-    }
+        None => match app.store.list(&query, 500) {
+            Ok(entries) => {
+                let total = app.store.count().unwrap_or(0);
+                (entries, total)
+            }
+            Err(e) => {
+                set_history_status(app, &format!("读取失败：{e}"));
+                return;
+            }
+        },
+    };
+    app.history_entries = entries;
+    let rows = app
+        .history_entries
+        .iter()
+        .map(|entry| {
+            vec![
+                entry.time_text.clone(),
+                util::truncate_chars(&entry.source.replace('\n', " "), 80),
+                util::truncate_chars(&entry.translation.replace('\n', " "), 100),
+            ]
+        })
+        .collect();
+    let status = format!("显示 {} 条 / 共 {} 条", app.history_entries.len(), total);
+    let Some(dlg) = app.history_dialog.as_mut() else {
+        return;
+    };
+    dlg.set_list(ID_HIST_LIST, rows);
+    dlg.set_text(ID_HIST_STATUS, &status);
 }
 
-unsafe fn fill_history_list(app: &mut App) {
-    let list = app.history_controls.list;
-    SendMessageW(list, LVM_DELETEALLITEMS, WPARAM(0), LPARAM(0));
-    for (idx, entry) in app.history_entries.iter().enumerate() {
-        let mut time = util::to_wide(&entry.time_text);
-        let mut source = util::to_wide(&util::truncate_chars(&entry.source.replace('\n', " "), 80));
-        let mut translation = util::to_wide(&util::truncate_chars(&entry.translation.replace('\n', " "), 100));
-        let mut item = LVITEMW::default();
-        item.mask = LVIF_TEXT;
-        item.iItem = idx as i32;
-        item.iSubItem = 0;
-        item.pszText = PWSTR(time.as_mut_ptr());
-        SendMessageW(
-            list,
-            LVM_INSERTITEMW,
-            WPARAM(0),
-            LPARAM(&mut item as *mut _ as isize),
-        );
-        for (sub, text) in [(1, &mut source), (2, &mut translation)] {
-            let mut sub_item = LVITEMW::default();
-            sub_item.iSubItem = sub;
-            sub_item.pszText = PWSTR(text.as_mut_ptr());
-            SendMessageW(
-                list,
-                LVM_SETITEMTEXTW,
-                WPARAM(idx),
-                LPARAM(&mut sub_item as *mut _ as isize),
-            );
-        }
+unsafe fn set_history_status(app: &mut App, text: &str) {
+    if let Some(dlg) = app.history_dialog.as_mut() {
+        dlg.set_text(ID_HIST_STATUS, text);
     }
 }
 
 unsafe fn selected_history_entry(app: &App) -> Option<Entry> {
-    let list = app.history_controls.list;
-    let idx = SendMessageW(
-        list,
-        LVM_GETNEXTITEM,
-        WPARAM(usize::MAX),
-        LPARAM(LVNI_SELECTED as isize),
-    )
-    .0;
-    if idx < 0 {
-        return None;
-    }
-    app.history_entries.get(idx as usize).cloned()
+    let index = app.history_dialog.as_ref()?.list_selected(ID_HIST_LIST)?;
+    app.history_entries.get(index).cloned()
 }
 
-unsafe fn handle_history_command(app: &mut App, id: usize) {
-    match id {
-        ID_HIST_SEARCH => refresh_history(app),
-        ID_HIST_OPEN => {
-            if let Some(entry) = selected_history_entry(app) {
-                app.open_detail(entry);
-            } else {
-                set_text(app.history_controls.status, "请先选择一条记录。");
+unsafe fn handle_history_command(app: &mut App, wparam: WPARAM) {
+    let code = wparam.0 >> 16;
+    let id = wparam.0 & 0xffff;
+    if code < dialog::NOTIFY_CLICK {
+        // 输入框发来的 EN_* 通知：引擎已经重绘。
+        return;
+    }
+    match (id, code) {
+        (ID_HIST_SEARCH, dialog::NOTIFY_CLICK) | (0, dialog::NOTIFY_ENTER) => refresh_history(app),
+        (ID_HIST_OPEN, dialog::NOTIFY_CLICK) | (ID_HIST_LIST, dialog::NOTIFY_LIST_OPEN) => {
+            match selected_history_entry(app) {
+                Some(entry) => app.open_detail(entry),
+                None => set_history_status(app, "请先选择一条记录。"),
             }
         }
-        ID_HIST_COPY => {
-            if let Some(entry) = selected_history_entry(app) {
+        (ID_HIST_COPY, dialog::NOTIFY_CLICK) => match selected_history_entry(app) {
+            Some(entry) => {
                 let text = format!("{}\n{}\n{}", entry.time_text, entry.source, entry.translation);
                 match copy_to_clipboard(app.history, &text) {
-                    Ok(()) => set_text(app.history_controls.status, "已复制所选记录。"),
-                    Err(e) => set_text(app.history_controls.status, &format!("复制失败：{e}")),
+                    Ok(()) => set_history_status(app, "已复制所选记录。"),
+                    Err(e) => set_history_status(app, &format!("复制失败：{e}")),
                 }
-            } else {
-                set_text(app.history_controls.status, "请先选择一条记录。");
             }
-        }
-        ID_HIST_CLOSE => {
+            None => set_history_status(app, "请先选择一条记录。"),
+        },
+        (ID_HIST_CLOSE, dialog::NOTIFY_CLICK) => {
             let _ = DestroyWindow(app.history);
-            app.history = HWND::default();
         }
         _ => {}
     }
 }
 
 unsafe fn create_detail_window(app: &mut App, entry: Entry) -> Result<(), String> {
-    let width = app.s(690);
-    let height = app.s(500);
-    let exstyle = WS_EX_TOPMOST | WS_EX_TOOLWINDOW;
-    let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
-    let mut rc = RECT {
-        left: 0,
-        top: 0,
-        right: width,
-        bottom: height,
-    };
-    AdjustWindowRectEx(&mut rc, style, false, exstyle)
-        .map_err(|e| format!("计算记录窗口尺寸失败：{e}"))?;
-    let ow = rc.right - rc.left;
-    let oh = rc.bottom - rc.top;
-    let x = (GetSystemMetrics(SM_CXSCREEN) - ow) / 2;
-    let y = (GetSystemMetrics(SM_CYSCREEN) - oh) / 2;
-    let hwnd = CreateWindowExW(
-        exstyle,
-        w!("ScreenWordDetail"),
-        w!("ScreenWord 查词记录"),
-        style,
-        x,
-        y,
-        ow,
-        oh,
-        HWND::default(),
-        HMENU::default(),
+    let mut dlg = dialog::Dialog::new(
         app.hinstance,
-        Some(app as *mut App as *const c_void),
-    )
-    .map_err(|e| format!("创建记录窗口失败：{e}"))?;
-    theme::title(hwnd);
-    app.detail = hwnd;
-    app.detail_entry = Some(entry.clone());
-    create_detail_controls(app, &entry)?;
-    let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
-    let _ = SetForegroundWindow(hwnd);
-    Ok(())
-}
-
-unsafe fn create_detail_controls(app: &mut App, entry: &Entry) -> Result<(), String> {
-    let parent = app.detail;
-    let h = app.hinstance;
-    let dpi = app.dpi;
-    let s = move |v: i32| scale_px(dpi, v);
-    let f = app.fonts.clone_ref();
-    let base = style_with(WS_CHILD, WS_VISIBLE.0);
-    let static_s = style_with(base, 0);
-    let edit_style = style_with(
-        base | WS_BORDER | WS_TABSTOP,
-        (ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL) as u32 | WS_VSCROLL.0,
+        app.dpi,
+        app.dialog_fonts(),
+        app.look(),
+        app.config.transparency,
     );
-    let time = create_control(
-        parent, w!("STATIC"), &entry.time_text, static_s, WINDOW_EX_STYLE(0), 0,
-        s(22), s(16), s(640), s(24), h, f.small,
+    dlg.create(
+        w!("ScreenWordDetail"),
+        "ScreenWord 查词记录",
+        DETAIL_WIDTH,
+        DETAIL_HEIGHT,
+        app as *mut App as *const c_void,
     )?;
-    app.detail_controls.time = time;
-    create_control(
-        parent, w!("STATIC"), "英文原文", static_s, WINDOW_EX_STYLE(0), 0,
-        s(22), s(50), s(200), s(24), h, f.strong,
+    app.detail = dlg.hwnd;
+    app.detail_entry = Some(entry.clone());
+    let mut time = dialog::Item::text(ID_DETAIL_TIME, &entry.time_text, dialog::Role::Hint);
+    time.rect = RECT { left: 24, top: 54, right: 676, bottom: 82 };
+    dlg.push(time);
+    let mut source_title =
+        dialog::Item::text(ID_DETAIL_SEC_SOURCE, "英文原文", dialog::Role::Section);
+    source_title.rect = RECT { left: 24, top: 88, right: 300, bottom: 116 };
+    dlg.push(source_title);
+    dlg.add_field(
+        ID_DETAIL_SOURCE,
+        RECT { left: 24, top: 118, right: 676, bottom: 258 },
+        &entry.source,
+        false,
+        true,
+        true,
     )?;
-    let source = create_control(
-        parent, w!("EDIT"), &entry.source, edit_style, WS_EX_CLIENTEDGE, 0,
-        s(22), s(76), s(646), s(120), h, f.body,
+    let mut translation_title =
+        dialog::Item::text(ID_DETAIL_SEC_TRANSLATION, "中文释义", dialog::Role::Section);
+    translation_title.rect = RECT { left: 24, top: 268, right: 300, bottom: 296 };
+    dlg.push(translation_title);
+    dlg.add_field(
+        ID_DETAIL_TRANSLATION,
+        RECT { left: 24, top: 298, right: 676, bottom: 448 },
+        &entry.translation,
+        false,
+        true,
+        true,
     )?;
-    app.detail_controls.source = source;
-    create_control(
-        parent, w!("STATIC"), "中文释义", static_s, WINDOW_EX_STYLE(0), 0,
-        s(22), s(212), s(200), s(24), h, f.strong,
-    )?;
-    let translation = create_control(
-        parent, w!("EDIT"), &entry.translation, edit_style, WS_EX_CLIENTEDGE, 0,
-        s(22), s(238), s(646), s(150), h, f.chinese,
-    )?;
-    app.detail_controls.translation = translation;
-    let button_style = style_with(base, BS_OWNERDRAW as u32 | WS_TABSTOP.0);
-    app.detail_controls.copy = create_control(
-        parent, w!("BUTTON"), "复制全部", button_style, WINDOW_EX_STYLE(0), ID_DETAIL_COPY,
-        s(500), s(418), s(96), s(34), h, f.body,
-    )?;
-    app.detail_controls.close = create_control(
-        parent, w!("BUTTON"), "关闭", button_style, WINDOW_EX_STYLE(0), ID_DETAIL_CLOSE,
-        s(606), s(418), s(62), s(34), h, f.body,
-    )?;
+    let mut copy = dialog::Item::button(ID_DETAIL_COPY, "复制全部", ID_DETAIL_COPY, true);
+    copy.rect = RECT { left: 476, top: 468, right: 580, bottom: 504 };
+    dlg.push(copy);
+    let mut close = dialog::Item::button(ID_DETAIL_CLOSE, "关闭", ID_DETAIL_CLOSE, false);
+    close.rect = RECT { left: 588, top: 468, right: 676, bottom: 504 };
+    dlg.push(close);
+    app.detail_dialog = Some(dlg);
+    let activate = app.fixture_out.is_none();
+    if let Some(dlg) = app.detail_dialog.as_mut() {
+        dlg.show(activate);
+    }
     Ok(())
 }
 
-unsafe fn handle_detail_command(app: &mut App, id: usize) {
-    match id {
-        ID_DETAIL_COPY => {
+unsafe fn handle_detail_command(app: &mut App, wparam: WPARAM) {
+    let code = wparam.0 >> 16;
+    let id = wparam.0 & 0xffff;
+    if code < dialog::NOTIFY_CLICK {
+        return;
+    }
+    match (id, code) {
+        (ID_DETAIL_COPY, dialog::NOTIFY_CLICK) => {
             if let Some(entry) = &app.detail_entry {
                 let text = format!("{}\n{}\n{}", entry.time_text, entry.source, entry.translation);
                 match copy_to_clipboard(app.detail, &text) {
                     Ok(()) => {
-                        let _ = SetWindowTextW(app.detail, w!("ScreenWord 查词记录（已复制）"));
+                        if let Some(dlg) = app.detail_dialog.as_mut() {
+                            dlg.set_title("ScreenWord 查词记录（已复制）");
+                        }
                     }
                     Err(e) => message_box(app.detail, &format!("复制失败：{e}"), MB_ICONERROR),
                 }
             }
         }
-        ID_DETAIL_CLOSE => {
+        (ID_DETAIL_CLOSE, dialog::NOTIFY_CLICK) => {
             let _ = DestroyWindow(app.detail);
-            app.detail = HWND::default();
         }
         _ => {}
     }
@@ -2325,9 +2312,11 @@ unsafe extern "system" fn main_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
         WM_NCHITTEST => {
             let mut point = message_point(lparam);
             let _ = ScreenToClient(hwnd, &mut point);
-            if point.y >= 0 && point.y < app.s(card::HEADER)
-                && point.x < app.card.rendered_width - app.s(card::ACTIONS)
-            {
+            let (x, y) = (point.x - app.card.margin, point.y - app.card.margin);
+            let (w, h) = (app.card.rendered_width, app.card.rendered_height);
+            if x < 0 || y < 0 || x >= w || y >= h {
+                LRESULT(HTTRANSPARENT as isize)
+            } else if y < app.s(card::HEADER) && x < w - app.s(card::ACTIONS) {
                 LRESULT(HTCAPTION as isize)
             } else {
                 LRESULT(HTCLIENT as isize)
@@ -2335,8 +2324,9 @@ unsafe extern "system" fn main_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
         }
         WM_LBUTTONUP => {
             let point = message_point(lparam);
-            let from_right = app.card.rendered_width - point.x;
-            if point.y < app.s(card::HEADER) {
+            let (x, y) = (point.x - app.card.margin, point.y - app.card.margin);
+            let from_right = app.card.rendered_width - x;
+            if y >= 0 && y < app.s(card::HEADER) {
                 if from_right < app.s(card::MENU) {
                     show_card_menu(app);
                 } else if from_right < app.s(card::ACTIONS) {
@@ -2387,7 +2377,12 @@ unsafe extern "system" fn main_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
         WM_TIMER if wparam.0 == FIXTURE_TIMER_ID => {
             let _ = KillTimer(hwnd, FIXTURE_TIMER_ID);
             if let Some(out) = app.fixture_out.clone() {
-                let target = if app.fixture_window == WindowKind::Settings { app.settings } else { hwnd };
+                let target = match app.fixture_window {
+                    WindowKind::Settings => app.settings,
+                    WindowKind::History => app.history,
+                    WindowKind::Detail => app.detail,
+                    WindowKind::Result => hwnd,
+                };
                 match capture_window::capture_window_png(target, &out) {
                     Ok(()) => {
                         logging::info(0, &format!("fixture_render_saved {}", out.display()));
@@ -2404,6 +2399,18 @@ unsafe extern "system" fn main_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
         WM_TIMER if wparam.0 == TRAY_RETRY_TIMER_ID => {
             let _ = KillTimer(hwnd, TRAY_RETRY_TIMER_ID);
             register_tray(app, "retry");
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == GLASS_TIMER_ID => {
+            // 定时重抓背景，让玻璃跟上背后内容的变化。
+            if IsWindowVisible(hwnd).as_bool() && !app.busy && app.overlay.0.is_null() {
+                app.card.invalidate();
+                let _ = app.render_card(None);
+            }
+            LRESULT(0)
+        }
+        WM_SETTINGCHANGE => {
+            app.sync_looks();
             LRESULT(0)
         }
         msg if app.taskbar_created != 0 && msg == app.taskbar_created => {
@@ -2623,6 +2630,69 @@ unsafe extern "system" fn overlay_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, 
     }
 }
 
+/// 在设置面板里切换外观或玻璃效果时立即预览（不落盘，取消或关闭时按配置还原）。
+unsafe fn preview_look(app: &mut App) {
+    let (appearance, quality) = {
+        let Some(dlg) = app.settings_dialog.as_ref() else {
+            return;
+        };
+        let appearance = match dlg.segmented(ID_SET_APPEARANCE) {
+            1 => AppearanceSetting::Light,
+            2 => AppearanceSetting::Dark,
+            _ => AppearanceSetting::System,
+        };
+        let quality = match dlg.segmented(ID_SET_QUALITY) {
+            1 => Quality::High,
+            2 => Quality::Medium,
+            3 => Quality::Low,
+            4 => Quality::Off,
+            _ => Quality::Auto,
+        };
+        (appearance, quality)
+    };
+    app.profile = glass::Profile::new(quality, appearance);
+    let hint = tier_label(app.profile.tier(), app.profile.low_gamut());
+    app.apply_look();
+    if let Some(dlg) = app.settings_dialog.as_mut() {
+        dlg.set_text(ID_SET_TIER_HINT, &hint);
+    }
+}
+
+unsafe fn handle_settings_command(app: &mut App, wparam: WPARAM) {
+    let code = wparam.0 >> 16;
+    let id = wparam.0 & 0xffff;
+    if code < dialog::NOTIFY_CLICK {
+        // 输入框发来的 EN_* 通知：引擎已经重绘。
+        return;
+    }
+    match (id, code) {
+        (ID_SET_BACKEND, dialog::NOTIFY_SELECT) => layout_settings(app),
+        (ID_SET_APPEARANCE | ID_SET_QUALITY, dialog::NOTIFY_SELECT) => preview_look(app),
+        (ID_SET_TRANSPARENCY, dialog::NOTIFY_SLIDE) => {
+            let value = app
+                .settings_dialog
+                .as_ref()
+                .map(|dlg| dlg.slider(ID_SET_TRANSPARENCY))
+                .unwrap_or(0) as u8;
+            if let Some(dlg) = app.settings_dialog.as_mut() {
+                dlg.set_text(ID_SET_TRANSPARENCY_LABEL, &format!("{value}%"));
+                dlg.set_clear(value);
+            }
+            app.preview_transparency(value);
+        }
+        (ID_SET_DSH_CONNECT, dialog::NOTIFY_CLICK) => connect_dsh(app, false),
+        (ID_SET_DSH_NEW, dialog::NOTIFY_CLICK) => connect_dsh(app, true),
+        (ID_SET_SAVE, dialog::NOTIFY_CLICK) | (0, dialog::NOTIFY_ENTER) => {
+            save_settings(app);
+        }
+        (ID_SET_CANCEL, dialog::NOTIFY_CLICK) => {
+            let _ = DestroyWindow(app.settings);
+        }
+        (ID_SET_OPEN_DATA, dialog::NOTIFY_CLICK) => open_data_dir(app),
+        _ => {}
+    }
+}
+
 unsafe extern "system" fn settings_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if msg == WM_NCCREATE {
         finish_nccreate(hwnd, lparam);
@@ -2631,44 +2701,30 @@ unsafe extern "system" fn settings_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM,
     let Some(app) = app_from(hwnd) else {
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     };
-    if let Some(result) = theme::message(hwnd, msg, wparam, lparam) {
-        return result;
+    if let Some(dlg) = app.settings_dialog.as_mut() {
+        if let Some(result) = dlg.dispatch(hwnd, msg, wparam, lparam) {
+            return result;
+        }
     }
     match msg {
-        WM_HSCROLL if lparam.0 == app.settings_controls.transparency.0 as isize => {
-            let value = SendMessageW(app.settings_controls.transparency, TBM_GETPOS, WPARAM(0), LPARAM(0)).0 as u8;
-            set_text(app.settings_controls.transparency_label, &format!("{value}%"));
-            app.preview_transparency(value);
+        WM_COMMAND => {
+            handle_settings_command(app, wparam);
             LRESULT(0)
         }
-        WM_COMMAND => {
-            let id = (wparam.0 & 0xffff) as usize;
-            match id {
-                ID_SET_BACKEND if (wparam.0 >> 16) == CBN_SELCHANGE_VALUE => layout_settings(app),
-                ID_SET_DSH_CONNECT => connect_dsh(app, false),
-                ID_SET_DSH_NEW => connect_dsh(app, true),
-                ID_SET_SAVE => {
-                    save_settings(app);
-                }
-                ID_SET_CANCEL => {
-                    let _ = DestroyWindow(hwnd);
-                    app.settings = HWND::default();
-                }
-                ID_SET_OPEN_DATA => open_data_dir(app),
-                _ => {}
-            }
+        WM_SETTINGCHANGE => {
+            app.sync_looks();
             LRESULT(0)
         }
         WM_CLOSE => {
             let _ = DestroyWindow(hwnd);
-            app.settings = HWND::default();
             LRESULT(0)
         }
         WM_DESTROY => {
             if app.settings == hwnd {
                 app.settings = HWND::default();
-                if !app.exiting {
-                    app.preview_transparency(app.config.transparency);
+                app.settings_dialog = None;
+                if !app.exiting && !app.settings_saved {
+                    app.reload_profile();
                 }
             }
             LRESULT(0)
@@ -2685,34 +2741,28 @@ unsafe extern "system" fn history_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, 
     let Some(app) = app_from(hwnd) else {
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     };
-    if let Some(result) = theme::message(hwnd, msg, wparam, lparam) {
-        return result;
+    if let Some(dlg) = app.history_dialog.as_mut() {
+        if let Some(result) = dlg.dispatch(hwnd, msg, wparam, lparam) {
+            return result;
+        }
     }
     match msg {
         WM_COMMAND => {
-            let id = (wparam.0 & 0xffff) as usize;
-            if id != 0 {
-                handle_history_command(app, id);
-            }
+            handle_history_command(app, wparam);
             LRESULT(0)
         }
-        WM_NOTIFY => {
-            let hdr = &*(lparam.0 as *const NMHDR);
-            if hdr.hwndFrom == app.history_controls.list && hdr.code == NM_DBLCLK {
-                if let Some(entry) = selected_history_entry(app) {
-                    app.open_detail(entry);
-                }
-            }
+        WM_SETTINGCHANGE => {
+            app.sync_looks();
             LRESULT(0)
         }
         WM_CLOSE => {
             let _ = DestroyWindow(hwnd);
-            app.history = HWND::default();
             LRESULT(0)
         }
         WM_DESTROY => {
             if app.history == hwnd {
                 app.history = HWND::default();
+                app.history_dialog = None;
             }
             LRESULT(0)
         }
@@ -2728,25 +2778,28 @@ unsafe extern "system" fn detail_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, l
     let Some(app) = app_from(hwnd) else {
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     };
-    if let Some(result) = theme::message(hwnd, msg, wparam, lparam) {
-        return result;
+    if let Some(dlg) = app.detail_dialog.as_mut() {
+        if let Some(result) = dlg.dispatch(hwnd, msg, wparam, lparam) {
+            return result;
+        }
     }
     match msg {
         WM_COMMAND => {
-            let id = (wparam.0 & 0xffff) as usize;
-            if id != 0 {
-                handle_detail_command(app, id);
-            }
+            handle_detail_command(app, wparam);
+            LRESULT(0)
+        }
+        WM_SETTINGCHANGE => {
+            app.sync_looks();
             LRESULT(0)
         }
         WM_CLOSE => {
             let _ = DestroyWindow(hwnd);
-            app.detail = HWND::default();
             LRESULT(0)
         }
         WM_DESTROY => {
             if app.detail == hwnd {
                 app.detail = HWND::default();
+                app.detail_dialog = None;
             }
             LRESULT(0)
         }

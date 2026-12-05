@@ -1,3 +1,4 @@
+use crate::glass::{AppearanceSetting, Quality};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -31,6 +32,10 @@ pub struct Config {
     pub hotkey: String,
     pub timeout_secs: u64,
     pub transparency: u8,
+    /// 玻璃画质："auto" | "high" | "medium" | "low" | "off"。
+    pub glass_quality: String,
+    /// 玻璃外观："system" | "dark" | "light"。
+    pub appearance: String,
     pub window_x: Option<i32>,
     pub window_y: Option<i32>,
 }
@@ -47,6 +52,8 @@ impl Default for Config {
             hotkey: DEFAULT_HOTKEY.to_string(),
             timeout_secs: DEFAULT_TIMEOUT_SECS,
             transparency: 50,
+            glass_quality: "auto".to_string(),
+            appearance: "system".to_string(),
             window_x: None,
             window_y: None,
         }
@@ -102,6 +109,8 @@ impl Config {
         }
         self.timeout_secs = self.timeout_secs.clamp(5, 600);
         self.transparency = self.transparency.min(80);
+        self.glass_quality = Quality::parse(&self.glass_quality).as_str().to_string();
+        self.appearance = AppearanceSetting::parse(&self.appearance).as_str().to_string();
     }
 }
 

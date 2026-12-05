@@ -7,6 +7,7 @@ pub mod db;
 pub mod diagnostics;
 pub mod dsh;
 pub mod fixture;
+pub mod glass;
 pub mod hotkey;
 pub mod logging;
 pub mod ocr;

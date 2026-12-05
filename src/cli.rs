@@ -6,6 +6,7 @@ pub enum WindowKind {
     Result,
     History,
     Settings,
+    Detail,
 }
 
 impl WindowKind {
@@ -14,8 +15,9 @@ impl WindowKind {
             "result" => Ok(Self::Result),
             "history" => Ok(Self::History),
             "settings" => Ok(Self::Settings),
+            "detail" => Ok(Self::Detail),
             _ => Err(format!(
-                "未知窗口“{value}”，可用 result、history、settings。"
+                "未知窗口“{value}”，可用 result、history、settings、detail。"
             )),
         }
     }
@@ -25,6 +27,7 @@ impl WindowKind {
             Self::Result => "ScreenWordMain",
             Self::History => "ScreenWordHistory",
             Self::Settings => "ScreenWordSettings",
+            Self::Detail => "ScreenWordDetail",
         }
     }
 
@@ -33,6 +36,7 @@ impl WindowKind {
             Self::Result => "result",
             Self::History => "history",
             Self::Settings => "settings",
+            Self::Detail => "detail",
         }
     }
 }
@@ -97,7 +101,7 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
                 i += 1;
                 let value = args
                     .get(i)
-                    .ok_or_else(|| "--snapshot-window 需要 result/history/settings。".to_string())?;
+                    .ok_or_else(|| "--snapshot-window 需要 result/history/settings/detail。".to_string())?;
                 let window = WindowKind::parse(value)?;
                 command = Some(Command::Snapshot {
                     window,
@@ -120,7 +124,7 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
                 i += 1;
                 let value = args
                     .get(i)
-                    .ok_or_else(|| "--window 需要 result/history/settings。".to_string())?;
+                    .ok_or_else(|| "--window 需要 result/history/settings/detail。".to_string())?;
                 fixture_window = WindowKind::parse(value)?;
                 window_was_set = true;
             }
@@ -152,16 +156,11 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
             window,
             out: out.ok_or_else(|| "--snapshot-window 缺少 --out <文件.png>。".to_string())?,
         },
-        Some(Command::RenderFixture { fixture, .. }) => {
-            if fixture_window == WindowKind::History {
-                return Err("--render-fixture 支持 --window result 或 settings。".to_string());
-            }
-            Command::RenderFixture {
+        Some(Command::RenderFixture { fixture, .. }) => Command::RenderFixture {
                 fixture,
                 window: fixture_window,
                 out: out.ok_or_else(|| "--render-fixture 缺少 --out <文件.png>。".to_string())?,
-            }
-        }
+            },
         Some(c) => {
             if out.is_some() || window_was_set {
                 return Err("--out 和 --window 只用于截图类命令。".to_string());
@@ -200,10 +199,10 @@ pub fn help() -> String {
       请求正在运行的 ScreenWord 正常退出。\n\
   ScreenWord.exe --diagnose\n\
       输出 JSON 状态：托盘、窗口、热键、OCR 语言、模型后端、DSH 对话、数据库、日志、最近错误。\n\
-  ScreenWord.exe --snapshot-window <result|history|settings> --out <文件.png>\n\
+  ScreenWord.exe --snapshot-window <result|history|settings|detail> --out <文件.png>\n\
       对正在运行的应用窗口截图，不抢焦点。\n\
-  ScreenWord.exe --render-fixture <样例.json> --window <result|settings> --out <文件.png>\n\
-      渲染固定样例的结果浮窗或设置窗口，不调用模型。\n\
+  ScreenWord.exe --render-fixture <样例.json> --window <result|history|settings|detail> --out <文件.png>\n\
+      渲染固定样例的窗口，不调用模型；历史与记录窗口使用样例里的 history / detail 字段。\n\
   ScreenWord.exe --help\n\
   ScreenWord.exe --version\n\n\
 全局选项:\n\

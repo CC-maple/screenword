@@ -9,6 +9,12 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
+use windows::core::{PCWSTR, PWSTR};
+use windows::Win32::Foundation::ERROR_SUCCESS;
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER,
+    HKEY_LOCAL_MACHINE, KEY_READ, REG_SZ, REG_VALUE_TYPE,
+};
 use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 
 #[derive(Serialize, Deserialize)]
@@ -43,12 +49,104 @@ fn save_session(data_dir: &Path, session: &SavedSession) -> Result<(), String> {
         .map_err(|e| format!("保存 DSH 对话记录失败：{e}"))
 }
 
+// 一个目录是不是完整的 DSH 桌面端安装。
+fn is_dsh_app(app: &Path) -> bool {
+    app.join("DeepSeek Harness.exe").is_file() && app.join("resources").join("app.asar").is_file()
+}
+
 fn installed_dsh() -> Option<PathBuf> {
-    let app = PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
-        .join("Programs")
-        .join("DeepSeek Harness");
-    let exe = app.join("DeepSeek Harness.exe");
-    (exe.is_file() && app.join("resources").join("app.asar").is_file()).then_some(app)
+    let default = std::env::var_os("LOCALAPPDATA")
+        .map(|dir| PathBuf::from(dir).join("Programs").join("DeepSeek Harness"));
+    default.into_iter().chain(registered_dsh()).find(|app| is_dsh_app(app))
+}
+
+// DSH 可以装到任意目录，安装器把位置写进卸载注册表；默认路径找不到时再查注册表。
+fn registered_dsh() -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    unsafe {
+        let uninstall = windows::core::w!("Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall");
+        for root in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
+            let mut list = HKEY::default();
+            if RegOpenKeyExW(root, uninstall, 0, KEY_READ, &mut list) != ERROR_SUCCESS {
+                continue;
+            }
+            let mut index = 0u32;
+            loop {
+                let mut name = [0u16; 256];
+                let mut len = name.len() as u32;
+                if RegEnumKeyExW(
+                    list,
+                    index,
+                    PWSTR(name.as_mut_ptr()),
+                    &mut len,
+                    None,
+                    PWSTR::null(),
+                    None,
+                    None,
+                ) != ERROR_SUCCESS
+                {
+                    break;
+                }
+                index += 1;
+                let sub: Vec<u16> =
+                    name[..len as usize].iter().copied().chain(std::iter::once(0)).collect();
+                let mut entry = HKEY::default();
+                if RegOpenKeyExW(list, PCWSTR(sub.as_ptr()), 0, KEY_READ, &mut entry) != ERROR_SUCCESS {
+                    continue;
+                }
+                let display = reg_text(entry, "DisplayName");
+                let location = reg_text(entry, "InstallLocation");
+                let _ = RegCloseKey(entry);
+                let is_dsh = display
+                    .map(|name| name.to_ascii_lowercase().contains("deepseek harness"))
+                    .unwrap_or(false);
+                if is_dsh {
+                    if let Some(dir) = location {
+                        let dir = dir.trim();
+                        if !dir.is_empty() {
+                            found.push(PathBuf::from(dir));
+                        }
+                    }
+                }
+            }
+            let _ = RegCloseKey(list);
+        }
+    }
+    found
+}
+
+// 读注册表里的 REG_SZ 字符串值。
+fn reg_text(key: HKEY, name: &str) -> Option<String> {
+    unsafe {
+        let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        let value = PCWSTR(wide.as_ptr());
+        let mut size = 0u32;
+        if RegQueryValueExW(key, value, None, None, None, Some(&mut size)) != ERROR_SUCCESS
+            || !(2..=1024).contains(&size)
+        {
+            return None;
+        }
+        let mut buffer = vec![0u8; size as usize];
+        let mut kind = REG_VALUE_TYPE(0);
+        if RegQueryValueExW(
+            key,
+            value,
+            None,
+            Some(&mut kind),
+            Some(buffer.as_mut_ptr()),
+            Some(&mut size),
+        ) != ERROR_SUCCESS
+            || kind != REG_SZ
+        {
+            return None;
+        }
+        buffer.truncate(size as usize);
+        // REG_SZ 按 UTF-16 存，结尾可能带一个 0。
+        let units: Vec<u16> =
+            buffer.chunks_exact(2).map(|pair| u16::from_le_bytes([pair[0], pair[1]])).collect();
+        let len = units.iter().position(|unit| *unit == 0).unwrap_or(units.len());
+        Some(String::from_utf16_lossy(&units[..len]))
+    }
 }
 
 pub fn launcher_detected() -> bool {
@@ -438,6 +536,21 @@ mod tests {
         println!("reconnect_resume_ms={}", started.elapsed().as_millis());
         client.disconnect();
         fs::remove_file(session_file(&dir)).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn only_a_complete_install_directory_is_accepted() {
+        let dir = Path::new(".tmp").join(format!("screenword-dsh-app-{}", std::process::id()));
+        fs::create_dir_all(dir.join("resources")).unwrap();
+        assert!(!is_dsh_app(&dir));
+        fs::write(dir.join("DeepSeek Harness.exe"), b"").unwrap();
+        assert!(!is_dsh_app(&dir));
+        fs::write(dir.join("resources").join("app.asar"), b"").unwrap();
+        assert!(is_dsh_app(&dir));
+        fs::remove_file(dir.join("resources").join("app.asar")).unwrap();
+        fs::remove_file(dir.join("DeepSeek Harness.exe")).unwrap();
+        fs::remove_dir(dir.join("resources")).unwrap();
         fs::remove_dir(dir).unwrap();
     }
 }
