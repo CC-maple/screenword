@@ -115,13 +115,12 @@ impl Card {
         self.scroll = (self.scroll + pixels).clamp(0, self.scroll_limit);
     }
 
-    pub unsafe fn render(
+    unsafe fn paint(
         &mut self,
-        hwnd: HWND,
-        target: Option<HDC>,
         dpi: u32,
         fonts: [HFONT; 3],
-    ) -> windows::core::Result<()> {
+        translucent: bool,
+    ) -> windows::core::Result<Surface> {
         let [small, source_font, translation_font] = fonts;
         let s = |px: i32| (px * dpi as i32 + 48) / 96;
         let left = s(14);
@@ -158,7 +157,7 @@ impl Card {
         let full_height = src_height + gap + zh_height + notice_gap + note_height + s(22);
         let height = full_height.clamp(s(45), s(268));
         self.scroll_limit = (full_height - height).max(0);
-        self.scroll_by(0);
+        self.scroll = self.scroll.clamp(0, self.scroll_limit);
         let size = SIZE { cx: width, cy: height };
         let surface = Surface::new(dc, size).inspect_err(|_| {
             let _ = DeleteDC(dc);
@@ -187,7 +186,7 @@ impl Card {
         let _ = GdiFlush();
 
         let pixels = std::slice::from_raw_parts_mut(surface.pixels, pixel_count);
-        let panel = if target.is_some() { 255 } else { (100 - u32::from(self.transparency)) * 255 / 100 };
+        let panel = if translucent { (100 - u32::from(self.transparency)) * 255 / 100 } else { 255 };
         let radius = s(11);
         for (i, pixel) in pixels.chunks_exact_mut(4).enumerate() {
             let x = i as i32 % width;
@@ -205,11 +204,51 @@ impl Card {
             pixel[2] = (ink + remaining * 19 / 255) as u8;
             pixel[3] = (ink + remaining) as u8;
         }
+        Ok(surface)
+    }
+
+    pub unsafe fn render(
+        &mut self, hwnd: HWND, target: Option<HDC>, dpi: u32, fonts: [HFONT; 3],
+    ) -> windows::core::Result<()> {
+        let surface = self.paint(dpi, fonts, target.is_none())?;
         if let Some(target) = target {
-            BitBlt(target, 0, 0, surface.size.cx, surface.size.cy, dc, 0, 0, SRCCOPY)
+            BitBlt(target, 0, 0, surface.size.cx, surface.size.cy, surface.dc, 0, 0, SRCCOPY)
         } else {
             let blend = BLENDFUNCTION { BlendOp: 0, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: 1 };
-            UpdateLayeredWindow(hwnd, None, None, Some(&size), dc, Some(&POINT::default()), COLORREF(0), Some(&blend), ULW_ALPHA)
+            UpdateLayeredWindow(hwnd, None, None, Some(&surface.size), surface.dc, Some(&POINT::default()), COLORREF(0), Some(&blend), ULW_ALPHA)
         }
+    }
+
+    pub unsafe fn snapshot(&mut self, dpi: u32, fonts: [HFONT; 3]) -> Result<Vec<u8>, String> {
+        let surface = self.paint(dpi, fonts, false).map_err(|e| format!("绘制截图失败：{e}"))?;
+        let SIZE { cx: width, cy: height } = surface.size;
+        let mut pixels = std::slice::from_raw_parts(surface.pixels, (width * height * 4) as usize).to_vec();
+        for px in pixels.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+        screenword::capture::encode_png(&screenword::capture::Crop { width, height, pixels })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
+        RECT { left, top, right, bottom }
+    }
+
+    #[test]
+    fn card_keeps_a_position_that_leaves_the_selection_clear() {
+        let point = avoid(rect(100, 150, 480, 205), rect(630, 320, 900, 440), rect(0, 0, 1000, 700), 12);
+        assert_eq!((point.x, point.y), (630, 320));
+    }
+
+    #[test]
+    fn card_moves_away_from_the_original_near_a_monitor_edge() {
+        let selection = rect(650, 550, 960, 612);
+        let point = avoid(selection, rect(700, 560, 970, 680), rect(0, 0, 1000, 700), 12);
+        assert!(point.x + 270 <= selection.left || point.y + 120 <= selection.top);
+        assert!((0..=730).contains(&point.x) && (0..=580).contains(&point.y));
     }
 }

@@ -26,6 +26,8 @@ pub struct Config {
     pub api_key: String,
     pub model: String,
     pub reasoning_effort: String,
+    /// 绑定使用的 DSH 会话 ID。为空时自动新建或沿用数据目录里的 dsh-session.json。
+    pub dsh_session_id: String,
     /// "ocr" sends only recognized text; "image" sends the cropped screenshot.
     pub capture_mode: String,
     pub hotkey: String,
@@ -43,6 +45,7 @@ impl Default for Config {
             api_key: String::new(),
             model: DEFAULT_MODEL.to_string(),
             reasoning_effort: DEFAULT_REASONING.to_string(),
+            dsh_session_id: String::new(),
             capture_mode: "ocr".to_string(),
             hotkey: DEFAULT_HOTKEY.to_string(),
             timeout_secs: DEFAULT_TIMEOUT_SECS,
@@ -102,6 +105,7 @@ impl Config {
         }
         self.timeout_secs = self.timeout_secs.clamp(5, 600);
         self.transparency = self.transparency.min(80);
+        self.dsh_session_id = self.dsh_session_id.trim().chars().take(128).collect();
     }
 }
 

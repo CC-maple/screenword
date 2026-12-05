@@ -10,5 +10,6 @@ pub mod fixture;
 pub mod hotkey;
 pub mod logging;
 pub mod ocr;
+pub mod snapshot;
 pub mod tray;
 pub mod util;

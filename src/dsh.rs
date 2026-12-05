@@ -43,6 +43,34 @@ fn save_session(data_dir: &Path, session: &SavedSession) -> Result<(), String> {
         .map_err(|e| format!("保存 DSH 对话记录失败：{e}"))
 }
 
+/// 决定本次连接要续接哪个会话：新建对话一律不续接；设置里填了绑定 ID 就优先用它；
+/// 否则沿用数据目录里保存的会话。绑定模式下不读取（也不改写）`dsh-session.json`。
+fn resolve_persisted(
+    new: bool,
+    bound: Option<&str>,
+    saved: impl FnOnce() -> Result<Option<SavedSession>, String>,
+) -> Result<Option<SavedSession>, String> {
+    if new {
+        return Ok(None);
+    }
+    match bound.map(str::trim).filter(|id| !id.is_empty()) {
+        Some(id) => Ok(Some(SavedSession { session_id: id.to_string() })),
+        None => saved(),
+    }
+}
+
+/// 拼接一轮 prompt 的文本。绑定会话默认已经带过指令，因此不再重复附带系统提示词。
+fn build_prompt_text(text: &str, has_image: bool, send_prompt: bool) -> String {
+    if !send_prompt {
+        return text.to_string();
+    }
+    if has_image {
+        format!("{DEFAULT_SYSTEM_PROMPT}\n\n输入是截图，请识别其中的文字并按要求输出。\n\n{text}")
+    } else {
+        format!("{DEFAULT_SYSTEM_PROMPT}\n\n{text}")
+    }
+}
+
 fn installed_dsh() -> Option<PathBuf> {
     let app = PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
         .join("Programs")
@@ -226,8 +254,14 @@ impl Connection {
         self.image_capable = false;
     }
 
-    pub fn connect(&mut self, data_dir: &Path, new: bool, timeout: Duration) -> Result<(), String> {
-        let result = self.attach(data_dir, new, true, Instant::now() + timeout, 0);
+    pub fn connect(
+        &mut self,
+        data_dir: &Path,
+        new: bool,
+        bound: Option<&str>,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        let result = self.attach(data_dir, new, true, bound, Instant::now() + timeout, 0);
         if result.is_err() {
             self.disconnect();
         }
@@ -237,20 +271,29 @@ impl Connection {
     pub fn lookup(
         &mut self,
         data_dir: &Path,
+        bound: Option<&str>,
         text: &str,
         image: Option<&[u8]>,
         timeout: Duration,
         seq: u64,
     ) -> Result<String, String> {
-        let result = self.prompt(data_dir, text, image, Instant::now() + timeout, seq);
+        let result = self.prompt(data_dir, bound, text, image, Instant::now() + timeout, seq);
         if result.is_err() {
             self.disconnect();
         }
         result
     }
 
-    fn attach(&mut self, data_dir: &Path, new: bool, allow_new: bool, deadline: Instant, seq: u64) -> Result<String, String> {
-        let persisted = if new { None } else { saved_session(data_dir)? };
+    fn attach(
+        &mut self,
+        data_dir: &Path,
+        new: bool,
+        allow_new: bool,
+        bound: Option<&str>,
+        deadline: Instant,
+        seq: u64,
+    ) -> Result<String, String> {
+        let persisted = resolve_persisted(new, bound, || saved_session(data_dir))?;
         if persisted.is_none() && !allow_new {
             return Err("尚未连接 DSH，请在设置中点击「连接 DSH」。".into());
         }
@@ -291,7 +334,13 @@ impl Connection {
             let started = Instant::now();
             process.call("session/resume", json!({
                 "sessionId":saved.session_id, "cwd":cwd, "mcpServers":[]
-            }), deadline, |_| {}).map_err(|e| format!("{e} 原 DSH 对话 ID 已保留，可重连或在设置里主动新建。"))?;
+            }), deadline, |_| {}).map_err(|e| {
+                if bound.is_some() {
+                    format!("绑定的 DSH 会话不可用（工作目录需为本程序数据目录）：{e}")
+                } else {
+                    format!("{e} 原 DSH 对话 ID 已保留，可重连或在设置里主动新建。")
+                }
+            })?;
             logging::info(seq, &format!("dsh_resume_finished elapsed_ms={}", started.elapsed().as_millis()));
             self.attached = Some(saved.session_id.clone());
             return Ok(saved.session_id);
@@ -309,12 +358,13 @@ impl Connection {
     fn prompt(
         &mut self,
         data_dir: &Path,
+        bound: Option<&str>,
         text: &str,
         image: Option<&[u8]>,
         deadline: Instant,
         seq: u64,
     ) -> Result<String, String> {
-        let session_id = self.attach(data_dir, false, false, deadline, seq)?;
+        let session_id = self.attach(data_dir, false, false, bound, deadline, seq)?;
         let image_capable = self.image_capable;
         let process = self.process.as_mut().expect("attached DSH connection");
         let started = Instant::now();
@@ -327,11 +377,19 @@ impl Connection {
             }
             None => None,
         };
-        let text = if image.is_some() {
-            format!("{DEFAULT_SYSTEM_PROMPT}\n\n输入是截图，请识别其中的文字并按要求输出。\n\n{text}")
-        } else {
-            format!("{DEFAULT_SYSTEM_PROMPT}\n\n{text}")
-        };
+        let send_prompt = bound.is_none();
+        if !send_prompt && image.is_none() && text.trim().is_empty() {
+            return Err("未识别到文字，请重新框选。".into());
+        }
+        logging::info(
+            seq,
+            &format!(
+                "dsh_system_prompt={} session={}",
+                if send_prompt { "sent" } else { "skipped" },
+                session_id.chars().take(8).collect::<String>()
+            ),
+        );
+        let text = build_prompt_text(text, image.is_some(), send_prompt);
         let mut prompt = vec![json!({"type":"text","text":text})];
         if let Some(png) = image {
             logging::info(seq, &format!("dsh_prompt_image bytes={}", png.len()));
@@ -392,8 +450,43 @@ mod tests {
     fn lookup_without_a_session_does_not_start_dsh() {
         let mut dsh = Connection::default();
         let dir = std::env::temp_dir().join(format!("screenword-unused-dsh-{}", std::process::id()));
-        assert!(dsh.lookup(&dir, "test", None, Duration::from_secs(5), 0).unwrap_err().contains("尚未连接"));
+        assert!(dsh.lookup(&dir, None, "test", None, Duration::from_secs(5), 0).unwrap_err().contains("尚未连接"));
         assert!(dsh.process.is_none());
+    }
+
+    #[test]
+    fn bound_session_takes_precedence_over_the_saved_one() {
+        let bound = resolve_persisted(false, Some(" cbb37439 "), || {
+            panic!("绑定模式不应读取 dsh-session.json")
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(bound.session_id, "cbb37439");
+
+        let saved = resolve_persisted(false, None, || Ok(Some(SavedSession { session_id: "auto".into() })))
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.session_id, "auto");
+
+        assert!(resolve_persisted(true, Some("ignored"), || panic!("新建对话不应读取旧会话"))
+            .unwrap()
+            .is_none());
+        assert!(resolve_persisted(false, Some("   "), || Ok(None)).unwrap().is_none());
+    }
+
+    #[test]
+    fn bound_session_prompts_carry_no_system_prompt() {
+        let bound = build_prompt_text("frozen ruins", false, false);
+        assert_eq!(bound, "frozen ruins");
+        assert!(!bound.contains(DEFAULT_SYSTEM_PROMPT));
+
+        let auto = build_prompt_text("frozen ruins", false, true);
+        assert!(auto.contains(DEFAULT_SYSTEM_PROMPT));
+        assert!(auto.ends_with("frozen ruins"));
+
+        let image = build_prompt_text("", true, true);
+        assert!(image.contains("输入是截图"));
+        assert!(image.contains(DEFAULT_SYSTEM_PROMPT));
     }
 
     #[test]
@@ -419,13 +512,13 @@ mod tests {
         let timeout = Duration::from_secs(120);
         let mut client = Connection::default();
         let start = Instant::now();
-        client.connect(&dir, false, timeout).unwrap();
+        client.connect(&dir, false, None, timeout).unwrap();
         let session = saved_session(&dir).unwrap().unwrap().session_id;
         println!("cold_connect_ms={}", start.elapsed().as_millis());
 
         for word in ["adventure", "frozen ruins"] {
             let started = Instant::now();
-            let result = client.lookup(&dir, word, None, timeout, 0).unwrap();
+            let result = client.lookup(&dir, None, word, None, timeout, 0).unwrap();
             assert!(!result.is_empty());
             assert_eq!(saved_session(&dir).unwrap().unwrap().session_id, session);
             println!("warm_lookup_ms={} result_chars={}", started.elapsed().as_millis(), result.chars().count());
@@ -433,7 +526,7 @@ mod tests {
 
         client.disconnect();
         let started = Instant::now();
-        client.connect(&dir, false, timeout).unwrap();
+        client.connect(&dir, false, None, timeout).unwrap();
         assert_eq!(client.attached.as_deref(), Some(session.as_str()));
         println!("reconnect_resume_ms={}", started.elapsed().as_millis());
         client.disconnect();

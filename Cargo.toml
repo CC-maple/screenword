@@ -13,6 +13,7 @@ windows = { version = "=0.58.0", features = [
   "Globalization",
   "Graphics_Imaging",
   "Media_Ocr",
+  "Win32_Security",
   "Security_Cryptography",
   "Storage_Streams",
   "Win32_Foundation",

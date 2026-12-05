@@ -45,6 +45,7 @@ struct AppReport {
     backend: config::Backend,
     dsh_launcher_detected: bool,
     dsh_saved_session: bool,
+    dsh_bound_session: bool,
     base_url: String,
     capture_mode: String,
     reasoning_effort: String,
@@ -90,6 +91,7 @@ pub fn report(log_level: Level) -> Result<String, String> {
         backend: cfg.backend,
         dsh_launcher_detected: crate::dsh::launcher_detected(),
         dsh_saved_session: crate::dsh::has_saved_session(&paths.data_dir)?,
+        dsh_bound_session: !cfg.dsh_session_id.trim().is_empty(),
         base_url: cfg.base_url,
         capture_mode: cfg.capture_mode,
         reasoning_effort: if cfg.reasoning_effort.is_empty() {

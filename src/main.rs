@@ -14,6 +14,7 @@ use screenword::fixture::Fixture;
 use screenword::hotkey::{self, Hotkey};
 use screenword::logging::{self, Level};
 use screenword::ocr;
+use screenword::snapshot;
 use screenword::tray;
 use screenword::util;
 use std::ffi::c_void;
@@ -79,6 +80,7 @@ const ID_SET_OPEN_DATA: usize = 1103;
 const ID_SET_BACKEND: usize = 1104;
 const ID_SET_DSH_CONNECT: usize = 1105;
 const ID_SET_DSH_NEW: usize = 1106;
+const ID_SET_ADVANCED: usize = 1107;
 
 const ID_HIST_SEARCH: usize = 1201;
 const ID_HIST_OPEN: usize = 1202;
@@ -258,17 +260,21 @@ struct SettingsControls {
     reasoning: HWND,
     timeout: HWND,
     hotkey: HWND,
-    data_path: HWND,
     save: HWND,
     cancel: HWND,
     open_data: HWND,
     dsh_connect: HWND,
     dsh_new: HWND,
     dsh_status: HWND,
+    dsh_session_label: HWND,
+    dsh_session: HWND,
     transparency: HWND,
     transparency_label: HWND,
-    openai_labels: [HWND; 4],
+    openai_labels: [HWND; 3],
     dsh_label: HWND,
+    advanced: HWND,
+    advanced_open: bool,
+    advanced_rows: [(HWND, i32); 5],
     shared_rows: Vec<(HWND, i32)>,
 }
 
@@ -361,6 +367,10 @@ impl App {
         Ok(())
     }
 
+    unsafe fn card_snapshot(&mut self) -> Result<Vec<u8>, String> {
+        self.card.snapshot(self.dpi, [self.fonts.small, self.fonts.card_source, self.fonts.card_translation])
+    }
+
     unsafe fn card_position(&self, rect: RECT) -> POINT {
         if let Some(selection) = self.last_selection {
             let monitor = MonitorFromRect(&selection, MONITOR_DEFAULTTONEAREST);
@@ -389,6 +399,12 @@ impl App {
     unsafe fn preview_transparency(&mut self, value: u8) {
         self.card.transparency = value;
         let _ = self.render_card(None);
+    }
+
+    fn has_current_translation(&self) -> bool {
+        self.last_success.as_ref().is_some_and(|(source, translation)| {
+            source == &self.card.source && translation == &self.card.translation
+        })
     }
 
     unsafe fn show_result(&self, activate: bool) {
@@ -557,6 +573,16 @@ fn run_app(mode: AppMode, log_level: Level) -> Result<(), String> {
 
         let is_normal = matches!(mode, AppMode::Normal { .. });
         let background = matches!(mode, AppMode::Normal { background: true });
+        let system_dpi = GetDpiForSystem().max(96);
+        let dpi = if is_normal {
+            system_dpi
+        } else {
+            std::env::var("SCREENWORD_FIXTURE_DPI")
+                .ok()
+                .and_then(|value| value.parse::<u32>().ok())
+                .filter(|value| (96..=192).contains(value))
+                .unwrap_or(system_dpi)
+        };
         if is_normal {
             if let Ok(existing) = FindWindowW(w!("ScreenWordMain"), PCWSTR::null()) {
                 if !existing.0.is_null() {
@@ -584,7 +610,7 @@ fn run_app(mode: AppMode, log_level: Level) -> Result<(), String> {
             &format!(
                 "app_start version={} dpi={} data_dir={} portable={} log={}",
                 env!("CARGO_PKG_VERSION"),
-                GetDpiForSystem(),
+                dpi,
                 paths.data_dir.display(),
                 paths.portable,
                 log_path.display()
@@ -595,7 +621,6 @@ fn run_app(mode: AppMode, log_level: Level) -> Result<(), String> {
         let icon = LoadIconW(hinstance, PCWSTR(1 as _))
             .or_else(|_| LoadIconW(None, IDI_APPLICATION))
             .unwrap_or_default();
-        let dpi = GetDpiForSystem().max(96);
         let fonts = Fonts::new(dpi);
         let cursor = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
 
@@ -644,7 +669,7 @@ fn run_app(mode: AppMode, log_level: Level) -> Result<(), String> {
             AppMode::Normal { .. } => (None, WindowKind::Result, None),
             AppMode::Fixture { fixture, window, out } => (Some(out), window, Some(fixture)),
         };
-        let dsh_status = dsh_idle_status(&paths);
+        let dsh_status = dsh_idle_status(&paths, &config.dsh_session_id);
 
         let transparency = config.transparency;
         let app = Box::new(App {
@@ -1138,9 +1163,13 @@ unsafe fn handle_worker_result(app: &mut App, lparam: LPARAM) {
     app.busy = false;
     if let Some(connected) = result.dsh_connected {
         app.dsh_status = if connected {
-            "已连接，继续使用已保存的对话".into()
+            if app.config.dsh_session_id.trim().is_empty() {
+                "已连接，继续使用已保存的对话".into()
+            } else {
+                "已连接，继续使用绑定的会话".into()
+            }
         } else {
-            result.error.clone().unwrap_or_else(|| dsh_idle_status(&app.paths))
+            result.error.clone().unwrap_or_else(|| dsh_idle_status(&app.paths, &app.config.dsh_session_id))
         };
     }
     if !app.settings.0.is_null() {
@@ -1507,8 +1536,10 @@ unsafe fn start_lookup(app: &mut App, crop: screenword::capture::Crop) {
                     screenword::api::Input::Png(png) => Some(png.as_slice()),
                     screenword::api::Input::Text(_) => None,
                 };
+                let bound = config.dsh_session_id.trim().to_string();
+                let bound = (!bound.is_empty()).then_some(bound.as_str());
                 dsh.lock().map_err(|_| "DSH 连接无法使用。".to_string()).and_then(|mut client| {
-                    client.lookup(&data_dir, &source, image, Duration::from_secs(config.timeout_secs), seq)
+                    client.lookup(&data_dir, bound, &source, image, Duration::from_secs(config.timeout_secs), seq)
                 })
             } else {
                 screenword::api::chat(&config, &input)
@@ -1610,10 +1641,15 @@ unsafe fn exit_app(app: &mut App) {
     let _ = DestroyWindow(app.main);
 }
 
-fn dsh_idle_status(paths: &Paths) -> String {
+fn dsh_idle_status(paths: &Paths, bound: &str) -> String {
+    let bound = bound.trim();
+    if !bound.is_empty() {
+        let short: String = bound.chars().take(8).collect();
+        return format!("已绑定 {short}…，连接后继续（不再附带系统提示词）");
+    }
     match dsh::has_saved_session(&paths.data_dir) {
-        Ok(true) => "已保存对话，连接后继续".into(),
-        Ok(false) => "未连接".into(),
+        Ok(true) => "已保存对话，连接后继续；留空则自动沿用".into(),
+        Ok(false) => "未连接；留空则自动新建对话".into(),
         Err(e) => e,
     }
 }
@@ -1634,30 +1670,43 @@ unsafe fn refresh_backend_controls(app: &App) {
     set_text(sc.dsh_status, &app.dsh_status);
 }
 
+unsafe fn place_settings_row(app: &App, control: HWND, y: i32) {
+    let mut rect = RECT::default();
+    let _ = GetWindowRect(control, &mut rect);
+    let mut point = POINT { x: rect.left, y: rect.top };
+    let _ = ScreenToClient(app.settings, &mut point);
+    let _ = SetWindowPos(control, None, point.x, app.s(y), 0, 0,
+        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
 unsafe fn layout_settings(app: &App) {
     let sc = &app.settings_controls;
     let local = selected_backend(sc) == Backend::Dsh;
-    for control in sc.openai_labels.into_iter().chain([sc.base_url, sc.api_key, sc.model, sc.reasoning]) {
+    for control in sc.openai_labels.into_iter().chain([sc.base_url, sc.api_key, sc.model]) {
         let _ = ShowWindow(control, if local { SW_HIDE } else { SW_SHOWNA });
     }
-    for control in [sc.dsh_label, sc.dsh_connect, sc.dsh_new, sc.dsh_status] {
+    for control in [sc.dsh_label, sc.dsh_connect, sc.dsh_new, sc.dsh_session_label, sc.dsh_session, sc.dsh_status] {
         let _ = ShowWindow(control, if local { SW_SHOWNA } else { SW_HIDE });
     }
-    let offset = if local { -34 } else { 0 };
+    place_settings_row(app, sc.advanced, 190);
+    set_text(sc.advanced, if sc.advanced_open { "⌄  高级" } else { "›  高级" });
+    for (index, &(control, y)) in sc.advanced_rows.iter().enumerate() {
+        let visible = sc.advanced_open && (!local || index < 3);
+        let _ = ShowWindow(control, if visible { SW_SHOWNA } else { SW_HIDE });
+        if visible {
+            place_settings_row(app, control, y);
+        }
+    }
+    let offset = if sc.advanced_open { 44 } else { 0 };
     for &(control, y) in &sc.shared_rows {
-        let mut rect = RECT::default();
-        let _ = GetWindowRect(control, &mut rect);
-        let mut point = POINT { x: rect.left, y: rect.top };
-        let _ = ScreenToClient(app.settings, &mut point);
-        let _ = SetWindowPos(control, None, point.x, app.s(y + offset), 0, 0,
-            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        place_settings_row(app, control, y + offset);
     }
     let mut bounds = RECT::default();
     let mut client = RECT::default();
     let _ = GetWindowRect(app.settings, &mut bounds);
     let _ = GetClientRect(app.settings, &mut client);
     let width = bounds.right - bounds.left;
-    let height = bounds.bottom - bounds.top - client.bottom + app.s(443 + offset);
+    let height = bounds.bottom - bounds.top - client.bottom + app.s(366 + offset);
     let (mut x, mut y) = (bounds.left, bounds.top);
     clamp_window_position(&mut x, &mut y, width, height);
     let _ = SetWindowPos(app.settings, None, x, y, width, height, SWP_NOZORDER | SWP_NOACTIVATE);
@@ -1668,16 +1717,32 @@ unsafe fn connect_dsh(app: &mut App, new: bool) {
     if app.dsh_busy || app.busy || selected_backend(&app.settings_controls) != Backend::Dsh {
         return;
     }
+    // 「新建对话」解除绑定，避免刚建的新会话又被旧绑定覆盖。
+    if new && !app.config.dsh_session_id.is_empty() {
+        let mut cfg = app.config.clone();
+        cfg.dsh_session_id.clear();
+        if let Err(e) = cfg.save(&app.paths.config_file) {
+            logging::error(0, "config_save", &e);
+            message_box(app.settings, &format!("保存设置失败：{e}"), MB_ICONERROR);
+            return;
+        }
+        app.config = cfg;
+        set_text(app.settings_controls.dsh_session, "");
+        app.dsh_status = dsh_idle_status(&app.paths, &app.config.dsh_session_id);
+    }
     app.dsh_busy = true;
     app.dsh_status = if new { "正在新建 DSH 对话…" } else { "正在连接 DSH…" }.into();
     refresh_backend_controls(app);
     let client = Arc::clone(&app.dsh);
     let data_dir = app.paths.data_dir.clone();
     let timeout = Duration::from_secs(app.config.timeout_secs);
+    let bound = (!new)
+        .then(|| app.config.dsh_session_id.trim().to_string())
+        .filter(|id| !id.is_empty());
     let main = app.main.0 as isize;
     std::thread::spawn(move || {
         let result = client.lock().map_err(|_| "DSH 连接无法使用。".to_string())
-            .and_then(|mut client| client.connect(&data_dir, new, timeout));
+            .and_then(|mut client| client.connect(&data_dir, new, bound.as_deref(), timeout));
         let ptr = Box::into_raw(Box::new(result));
         if PostMessageW(HWND(main as *mut c_void), WM_APP_DSH_RESULT, WPARAM(0), LPARAM(ptr as isize)).is_err() {
             drop(Box::from_raw(ptr));
@@ -1687,8 +1752,8 @@ unsafe fn connect_dsh(app: &mut App, new: bool) {
 
 unsafe fn create_settings_window(app: &mut App) -> Result<(), String> {
     let width = app.s(632);
-    let height = app.s(443);
-    let exstyle = WS_EX_TOPMOST | WS_EX_TOOLWINDOW;
+    let height = app.s(366);
+    let exstyle = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED;
     let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
     let mut rc = RECT {
         left: 0,
@@ -1717,7 +1782,7 @@ unsafe fn create_settings_window(app: &mut App) -> Result<(), String> {
         Some(app as *mut App as *const c_void),
     )
     .map_err(|e| format!("创建设置窗口失败：{e}"))?;
-    theme::title(hwnd);
+    theme::settings_surface(hwnd);
     app.settings = hwnd;
     app.settings_controls = SettingsControls::default();
     create_settings_controls(app)?;
@@ -1806,7 +1871,6 @@ unsafe fn create_settings_controls(app: &mut App) -> Result<(), String> {
         label(parent, "Base URL", s(24), s(88), s(110))?,
         label(parent, "API Key", s(24), s(122), s(110))?,
         label(parent, "模型", s(24), s(157), s(110))?,
-        label(parent, "推理强度", s(389), s(157), s(82))?,
     ];
     app.settings_controls.openai_labels = openai_labels;
     app.settings_controls.base_url = edit(parent, &app.config.base_url, s(142), s(85), s(466), WINDOW_EX_STYLE(0), ES_AUTOHSCROLL as u32)?;
@@ -1814,58 +1878,61 @@ unsafe fn create_settings_controls(app: &mut App) -> Result<(), String> {
         parent, &app.config.api_key, s(142), s(119), s(466),
         WINDOW_EX_STYLE(0), (ES_PASSWORD | ES_AUTOHSCROLL) as u32,
     )?;
-    app.settings_controls.model = edit(parent, &app.config.model, s(142), s(154), s(225), WINDOW_EX_STYLE(0), ES_AUTOHSCROLL as u32)?;
+    app.settings_controls.model = edit(parent, &app.config.model, s(142), s(154), s(466), WINDOW_EX_STYLE(0), ES_AUTOHSCROLL as u32)?;
     let effort = match app.config.reasoning_effort.as_str() {
         "" => 0,
         "low" => 1,
         "high" => 3,
         _ => 2,
     };
-    app.settings_controls.reasoning = combo(&["关闭思考", "low", "medium", "high"], effort, 0, 473, 150, 135)?;
 
     app.settings_controls.dsh_label = label(parent, "DSH 对话", s(24), s(88), s(110))?;
     app.settings_controls.dsh_connect = button("连接 DSH", ID_SET_DSH_CONNECT, 142, 84, 101)?;
     app.settings_controls.dsh_new = button("新建对话", ID_SET_DSH_NEW, 251, 84, 96)?;
-    app.settings_controls.dsh_status = hint(parent, "", s(142), s(121), s(466))?;
+    app.settings_controls.dsh_session_label = label(parent, "会话 ID", s(24), s(122), s(110))?;
+    app.settings_controls.dsh_session = edit(
+        parent, &app.config.dsh_session_id, s(142), s(119), s(466),
+        WINDOW_EX_STYLE(0), ES_AUTOHSCROLL as u32,
+    )?;
+    app.settings_controls.dsh_status = hint(parent, "", s(142), s(152), s(466))?;
 
-    let appearance = section(parent, "外观与快捷键", s(24), s(198))?;
-    let slider_label = label(parent, "底板透明度", s(24), s(235), s(110))?;
+    app.settings_controls.advanced = button("高级", ID_SET_ADVANCED, 24, 190, 88)?;
+    let timeout_label = label(parent, "请求超时", s(24), s(231), s(110))?;
+    let timeout = edit(parent, &app.config.timeout_secs.to_string(), s(142), s(228), s(76), WINDOW_EX_STYLE(0), 0)?;
+    let seconds = label(parent, "秒", s(227), s(231), s(38))?;
+    let reasoning_label = label(parent, "推理强度", s(330), s(231), s(82))?;
+    let reasoning = combo(&["关闭思考", "low", "medium", "high"], effort, 0, 416, 225, 192)?;
+    app.settings_controls.reasoning = reasoning;
+    app.settings_controls.timeout = timeout;
+    app.settings_controls.advanced_rows = [
+        (timeout_label, 231), (timeout, 228), (seconds, 231),
+        (reasoning_label, 231), (reasoning, 225),
+    ];
+
+    let appearance = section(parent, "浮窗", s(24), s(242))?;
+    let slider_label = label(parent, "底板透明度", s(24), s(281), s(110))?;
     let slider = create_control(
         parent, w!("msctls_trackbar32"), "", base | WS_TABSTOP, WINDOW_EX_STYLE(0), 0,
-        s(142), s(228), s(235), s(32), h, f.body,
+        s(142), s(274), s(173), s(32), h, f.body,
     )?;
     SendMessageW(slider, TBM_SETRANGEMAX, WPARAM(1), LPARAM(80));
     SendMessageW(slider, TBM_SETPOS, WPARAM(1), LPARAM(app.config.transparency as isize));
-    let slider_value = label(parent, &format!("{}%", app.config.transparency), s(390), s(235), s(60))?;
+    let slider_value = label(parent, &format!("{}%", app.config.transparency), s(326), s(281), s(45))?;
     app.settings_controls.transparency = slider;
     app.settings_controls.transparency_label = slider_value;
-    let hotkey_label = label(parent, "全局热键", s(24), s(273), s(110))?;
-    let hotkey = edit(parent, &app.config.hotkey, s(142), s(270), s(155), WINDOW_EX_STYLE(0), 0)?;
+    let hotkey_label = label(parent, "截图热键", s(389), s(281), s(75))?;
+    let hotkey = edit(parent, &app.config.hotkey, s(469), s(278), s(139), WINDOW_EX_STYLE(0), 0)?;
     app.settings_controls.hotkey = hotkey;
-    let timeout_label = label(parent, "请求超时", s(330), s(273), s(80))?;
-    let timeout = edit(parent, &app.config.timeout_secs.to_string(), s(416), s(270), s(76), WINDOW_EX_STYLE(0), 0)?;
-    app.settings_controls.timeout = timeout;
-    let seconds = label(parent, "秒", s(501), s(273), s(36))?;
-
-    let data_section = section(parent, "数据", s(24), s(312))?;
-    let data_label = label(parent, "数据目录", s(24), s(350), s(110))?;
-    let data_path = edit(
-        parent, &app.paths.data_dir.to_string_lossy(), s(142), s(347), s(365), WINDOW_EX_STYLE(0),
-        (ES_READONLY | ES_AUTOHSCROLL) as u32,
-    )?;
-    app.settings_controls.data_path = data_path;
-    let open_data = button("打开", ID_SET_OPEN_DATA, 515, 345, 93)?;
+    let open_data = button("打开数据目录", ID_SET_OPEN_DATA, 24, 321, 114)?;
     app.settings_controls.open_data = open_data;
 
-    let save = button("保存", ID_SET_SAVE, 416, 394, 92)?;
-    let cancel = button("取消", ID_SET_CANCEL, 516, 394, 92)?;
+    let save = button("保存", ID_SET_SAVE, 516, 321, 92)?;
+    let cancel = button("取消", ID_SET_CANCEL, 416, 321, 92)?;
     app.settings_controls.save = save;
     app.settings_controls.cancel = cancel;
     app.settings_controls.shared_rows = vec![
-        (appearance, 198), (slider_label, 235), (slider, 228), (slider_value, 235),
-        (hotkey_label, 273), (hotkey, 270), (timeout_label, 273), (timeout, 270), (seconds, 273),
-        (data_section, 312), (data_label, 350), (data_path, 347), (open_data, 345),
-        (save, 394), (cancel, 394),
+        (appearance, 242), (slider_label, 281), (slider, 274), (slider_value, 281),
+        (hotkey_label, 281), (hotkey, 278), (open_data, 321), (save, 321), (cancel, 321),
     ];
     layout_settings(app);
     Ok(())
@@ -1878,6 +1945,7 @@ unsafe fn save_settings(app: &mut App) -> bool {
     let model = get_text(sc.model);
     let timeout_text = get_text(sc.timeout);
     let hotkey_text = get_text(sc.hotkey);
+    let dsh_session = get_text(sc.dsh_session);
     let mode_idx = SendMessageW(sc.mode, CB_GETCURSEL_VALUE, WPARAM(0), LPARAM(0)).0;
     let reasoning_idx = SendMessageW(sc.reasoning, CB_GETCURSEL_VALUE, WPARAM(0), LPARAM(0)).0;
     let mut cfg = app.config.clone();
@@ -1897,6 +1965,11 @@ unsafe fn save_settings(app: &mut App) -> bool {
         3 => "high".into(),
         _ => "medium".into(),
     };
+    cfg.dsh_session_id = dsh_session.trim().to_string();
+    if cfg.dsh_session_id.chars().any(char::is_whitespace) {
+        message_box(app.settings, "会话 ID 不能包含空格或换行。", MB_ICONWARNING);
+        return false;
+    }
     cfg.timeout_secs = match timeout_text.trim().parse::<u64>() {
         Ok(v) if (5..=600).contains(&v) => v,
         _ => {
@@ -1940,6 +2013,7 @@ unsafe fn save_settings(app: &mut App) -> bool {
     }
     cfg.hotkey = new_hotkey.label.clone();
     let switched_to_openai = app.config.backend == Backend::Dsh && cfg.backend == Backend::OpenAi;
+    let binding_changed = app.config.dsh_session_id != cfg.dsh_session_id;
     app.hotkey = Some(new_hotkey);
     if let Err(e) = cfg.save(&app.paths.config_file) {
         logging::error(0, "config_save", &e);
@@ -1947,11 +2021,11 @@ unsafe fn save_settings(app: &mut App) -> bool {
         return false;
     }
     app.config = cfg;
-    if switched_to_openai {
+    if switched_to_openai || binding_changed {
         if let Ok(mut client) = app.dsh.try_lock() {
             client.disconnect();
         }
-        app.dsh_status = dsh_idle_status(&app.paths);
+        app.dsh_status = dsh_idle_status(&app.paths, &app.config.dsh_session_id);
     }
     update_tray_tip(app);
     logging::info(
@@ -2366,6 +2440,18 @@ unsafe extern "system" fn main_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
         WM_PRINT | WM_PRINTCLIENT => {
             LRESULT(app.render_card(Some(HDC(wparam.0 as _))).is_ok() as isize)
         }
+        snapshot::MESSAGE => {
+            if !IsWindowVisible(hwnd).as_bool() {
+                return LRESULT(0);
+            }
+            let result = app.card_snapshot().and_then(|png| {
+                snapshot::respond(wparam.0 as u32, lparam.0 as usize, &png)
+            });
+            if let Err(error) = &result {
+                logging::error(0, "snapshot", error);
+            }
+            LRESULT(result.is_ok() as isize)
+        }
         WM_HOTKEY => {
             if wparam.0 as i32 == HOTKEY_ID {
                 if app.overlay.0.is_null() && !app.busy {
@@ -2387,8 +2473,12 @@ unsafe extern "system" fn main_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
         WM_TIMER if wparam.0 == FIXTURE_TIMER_ID => {
             let _ = KillTimer(hwnd, FIXTURE_TIMER_ID);
             if let Some(out) = app.fixture_out.clone() {
-                let target = if app.fixture_window == WindowKind::Settings { app.settings } else { hwnd };
-                match capture_window::capture_window_png(target, &out) {
+                let rendered = if app.fixture_window == WindowKind::Settings {
+                    capture_window::capture_window_png(app.settings, &out)
+                } else {
+                    app.card_snapshot().and_then(|png| capture_window::write_png(&out, &png))
+                };
+                match rendered {
                     Ok(()) => {
                         logging::info(0, &format!("fixture_render_saved {}", out.display()));
                     }
@@ -2655,6 +2745,10 @@ unsafe extern "system" fn settings_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM,
                     app.settings = HWND::default();
                 }
                 ID_SET_OPEN_DATA => open_data_dir(app),
+                ID_SET_ADVANCED => {
+                    app.settings_controls.advanced_open = !app.settings_controls.advanced_open;
+                    layout_settings(app);
+                }
                 _ => {}
             }
             LRESULT(0)

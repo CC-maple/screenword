@@ -2,15 +2,14 @@ use crate::capture::Crop;
 use std::ffi::c_void;
 use std::fs;
 use std::path::Path;
-use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC, SelectObject,
     BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HGDIOBJ,
 };
 use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetClassNameW, GetWindowRect, IsWindowVisible, SendMessageTimeoutW,
-    PW_RENDERFULLCONTENT, SMTO_ABORTIFHUNG, WM_PRINTCLIENT,
+    EnumWindows, GetClassNameW, GetWindowRect, IsWindowVisible, PW_RENDERFULLCONTENT,
 };
 
 struct FindContext {
@@ -55,6 +54,11 @@ pub fn capture_window_png(hwnd: HWND, out: &Path) -> Result<(), String> {
         if !IsWindowVisible(hwnd).as_bool() {
             return Err("目标窗口当前不可见，请先从托盘打开。".to_string());
         }
+        let mut class = [0u16; 64];
+        let class_len = GetClassNameW(hwnd, &mut class).max(0) as usize;
+        if class[..class_len].iter().copied().eq("ScreenWordMain".encode_utf16()) {
+            return write_png(out, &crate::snapshot::request(hwnd)?);
+        }
         let mut rect = RECT::default();
         GetWindowRect(hwnd, &mut rect).map_err(|e| format!("读取窗口尺寸失败：{e}"))?;
         let width = rect.right - rect.left;
@@ -92,16 +96,7 @@ pub fn capture_window_png(hwnd: HWND, out: &Path) -> Result<(), String> {
         let bitmap = CreateDIBSection(mem_dc, &bi, DIB_RGB_COLORS, &mut bits, None, 0)
             .map_err(|e| format!("创建截图位图失败：{e}"))?;
         let old = SelectObject(mem_dc, HGDIOBJ(bitmap.0));
-        let mut class = [0u16; 64];
-        let class_len = GetClassNameW(hwnd, &mut class).max(0) as usize;
-        let mut drawn = 0;
-        let layered_card = class[..class_len].iter().copied().eq("ScreenWordMain".encode_utf16());
-        let printed = if layered_card {
-            SendMessageTimeoutW(hwnd, WM_PRINTCLIENT, WPARAM(mem_dc.0 as usize), LPARAM(0),
-                SMTO_ABORTIFHUNG, 1000, Some(&mut drawn)).0 != 0 && drawn == 1
-        } else {
-            PrintWindow(hwnd, mem_dc, PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT)).as_bool()
-        };
+        let printed = PrintWindow(hwnd, mem_dc, PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT)).as_bool();
         let pixels = if printed && !bits.is_null() {
             let slice = std::slice::from_raw_parts(bits as *const u8, byte_len);
             let mut data = slice.to_vec();
@@ -128,20 +123,18 @@ pub fn capture_window_png(hwnd: HWND, out: &Path) -> Result<(), String> {
             height,
             pixels,
         })?;
-        if let Some(parent) = out.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent).map_err(|e| format!("创建输出目录失败：{e}"))?;
-            }
-        }
-        let tmp = out.with_extension("png.tmp");
-        fs::write(&tmp, png).map_err(|e| format!("写入截图失败：{e}"))?;
-        if out.exists() {
-            let _ = fs::remove_file(out);
-        }
-        fs::rename(&tmp, out).map_err(|e| {
-            let _ = fs::remove_file(&tmp);
-            format!("保存截图失败：{e}")
-        })?;
-        Ok(())
+        write_png(out, &png)
     }
+}
+
+pub fn write_png(out: &Path, png: &[u8]) -> Result<(), String> {
+    if let Some(parent) = out.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+        fs::create_dir_all(parent).map_err(|e| format!("创建输出目录失败：{e}"))?;
+    }
+    let tmp = out.with_extension("png.tmp");
+    fs::write(&tmp, png).map_err(|e| format!("写入截图失败：{e}"))?;
+    fs::rename(&tmp, out).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("保存截图失败：{e}")
+    })
 }

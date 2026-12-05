@@ -25,6 +25,11 @@ pub unsafe fn title(hwnd: HWND) {
     );
 }
 
+pub unsafe fn settings_surface(hwnd: HWND) {
+    title(hwnd);
+    let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 230, LWA_ALPHA);
+}
+
 pub unsafe fn message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
     static PAGE: OnceLock<usize> = OnceLock::new();
     static INPUT: OnceLock<usize> = OnceLock::new();
