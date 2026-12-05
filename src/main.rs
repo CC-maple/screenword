@@ -28,11 +28,13 @@ use windows::Win32::Foundation::{
     WPARAM, ERROR_HOTKEY_ALREADY_REGISTERED,
 };
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateFontW, CreatePen, DeleteObject, DrawTextW, EndPaint, FillRect,
+    BeginPaint, CreateCompatibleDC, CreateFontW, CreatePen, DeleteDC, DeleteObject, DrawTextW,
+    EndPaint, FillRect,
     GetMonitorInfoW, MonitorFromRect, MONITORINFO, MONITOR_DEFAULTTONEAREST,
     GetStockObject, InvalidateRect, Rectangle, ScreenToClient,
     SelectObject, SetBkMode, SetTextColor, UpdateWindow, BLACK_BRUSH, COLOR_WINDOW,
-    DT_CENTER, DT_LEFT, DT_SINGLELINE, DT_VCENTER, DRAW_TEXT_FORMAT, HBRUSH, HDC, HFONT, HGDIOBJ,
+    DT_CALCRECT, DT_CENTER, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK,
+    DRAW_TEXT_FORMAT, HBRUSH, HDC, HFONT, HGDIOBJ,
     NULL_BRUSH, PAINTSTRUCT, PS_SOLID, TRANSPARENT,
 };
 use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
@@ -42,7 +44,8 @@ use windows::Win32::UI::HiDpi::{
     GetDpiForSystem, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, RegisterHotKey, ReleaseCapture, SetCapture, SetFocus, UnregisterHotKey,
+    EnableWindow, GetKeyState, RegisterHotKey, ReleaseCapture, SetCapture, SetFocus,
+    UnregisterHotKey,
     HOT_KEY_MODIFIERS, MOD_NOREPEAT, VK_ESCAPE,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -120,6 +123,10 @@ const ID_DETAIL_TRANSLATION: usize = 1304;
 const ID_DETAIL_TIME: usize = 1305;
 const ID_DETAIL_SEC_SOURCE: usize = 1306;
 const ID_DETAIL_SEC_TRANSLATION: usize = 1307;
+
+// 玻璃提示弹窗。
+const ID_MSG_TEXT: usize = 1501;
+const ID_MSG_OK: usize = 1502;
 
 const ID_TRAY_SHOW: usize = 1401;
 const ID_TRAY_HISTORY: usize = 1402;
@@ -306,6 +313,10 @@ struct App {
     settings_dialog: Option<dialog::Dialog>,
     history_dialog: Option<dialog::Dialog>,
     detail_dialog: Option<dialog::Dialog>,
+    /// 玻璃提示弹窗（替代系统消息框）及其所属窗口。
+    message: HWND,
+    message_dialog: Option<dialog::Dialog>,
+    message_owner: HWND,
     /// 设置面板关闭时是否已经保存（没保存就按配置还原外观预览）。
     settings_saved: bool,
     /// 是否正处于系统移动/缩放循环中（拖动浮窗时为 true）。
@@ -378,6 +389,9 @@ impl App {
             if let Some(dialog) = dialog {
                 dialog.set_look(look);
             }
+        }
+        if let Some(dialog) = self.message_dialog.as_mut() {
+            dialog.set_look(look);
         }
         if self.menu.is_open() {
             self.menu.refresh();
@@ -485,6 +499,27 @@ impl App {
         let _ = ShowWindow(self.main, SW_HIDE);
     }
 
+    /// 玻璃提示弹窗：替代系统消息框。打开时禁用所属窗口，关闭时恢复。
+    unsafe fn show_message(&mut self, owner: HWND, text: &str) {
+        close_message(self);
+        match create_message_window(self, text) {
+            Ok(()) => {
+                self.message_owner = owner;
+                if !owner.0.is_null() {
+                    let _ = EnableWindow(owner, false);
+                }
+                if let Some(dlg) = self.message_dialog.as_mut() {
+                    dlg.show(true);
+                }
+            }
+            Err(e) => {
+                logging::error(0, "message_dialog", &e);
+                // 退路：玻璃弹窗建不起来时仍然用系统消息框，保证提示能被看到。
+                message_box(owner, text, MB_ICONWARNING);
+            }
+        }
+    }
+
     unsafe fn save_window_position(&mut self) {
         if self.main.0.is_null() || self.exiting {
             return;
@@ -509,7 +544,7 @@ impl App {
             return;
         }
         if let Err(e) = create_settings_window(self) {
-            message_box(self.main, &format!("无法打开设置：{e}"), MB_ICONERROR);
+            self.show_message(self.main, &format!("无法打开设置：{e}"));
         }
     }
 
@@ -522,7 +557,7 @@ impl App {
             return;
         }
         if let Err(e) = create_history_window(self) {
-            message_box(self.main, &format!("无法打开历史：{e}"), MB_ICONERROR);
+            self.show_message(self.main, &format!("无法打开历史：{e}"));
         }
     }
 
@@ -532,7 +567,7 @@ impl App {
             self.detail = HWND::default();
         }
         if let Err(e) = create_detail_window(self, entry) {
-            message_box(self.main, &format!("无法打开记录：{e}"), MB_ICONERROR);
+            self.show_message(self.main, &format!("无法打开记录：{e}"));
         }
     }
 }
@@ -652,6 +687,15 @@ fn run_app(mode: AppMode, log_level: Level) -> Result<(), String> {
             hinstance,
         )?;
         register_class(
+            w!("ScreenWordMessage"),
+            Some(message_wndproc),
+            icon,
+            cursor,
+            HBRUSH((COLOR_WINDOW.0 as isize + 1) as *mut c_void),
+            WNDCLASS_STYLES(0),
+            hinstance,
+        )?;
+        register_class(
             w!("ScreenWordDetail"),
             Some(detail_wndproc),
             icon,
@@ -718,6 +762,9 @@ fn run_app(mode: AppMode, log_level: Level) -> Result<(), String> {
             settings_dialog: None,
             history_dialog: None,
             detail_dialog: None,
+            message: HWND::default(),
+            message_dialog: None,
+            message_owner: HWND::default(),
             settings_saved: false,
             moving: false,
             fixture_history,
@@ -803,7 +850,7 @@ fn run_app(mode: AppMode, log_level: Level) -> Result<(), String> {
                 if background {
                     logging::error(0, "config_load", &warning);
                 } else {
-                    message_box(main, &warning, MB_ICONWARNING);
+                    app.show_message(main, &warning);
                 }
             }
             if app.config.backend == Backend::OpenAi && app.config.api_key.trim().is_empty() {
@@ -969,13 +1016,12 @@ unsafe fn register_initial_hotkey(app: &mut App, show_errors: bool) {
             app.hotkey = None;
             logging::error(0, "hotkey_register", &e);
             if show_errors {
-                message_box(
+                app.show_message(
                     app.main,
                     &format!(
                         "全局热键 {} 注册失败，可能被 LunaTranslator 或其他程序占用。\n\n{e}\n\n请在设置中换一个组合键。",
                         spec.label
                     ),
-                    MB_ICONWARNING,
                 );
             }
             app.open_settings();
@@ -1078,6 +1124,121 @@ unsafe fn show_tray_menu(app: &mut App) {
     );
     let _ = PostMessageW(app.main, 0, WPARAM(0), LPARAM(0));
     let _ = DestroyMenu(menu);
+}
+
+unsafe fn close_message(app: &mut App) {
+    if !app.message.0.is_null() {
+        let _ = DestroyWindow(app.message);
+    }
+}
+
+/// 量出文字换行后的高度（DIP），按内容撑开面板。
+unsafe fn create_message_window(app: &mut App, text: &str) -> Result<(), String> {
+    use dialog::{Item, Role};
+    const WIDTH: i32 = 440;
+    const PAD: i32 = 24;
+    let dc = CreateCompatibleDC(None);
+    if dc.is_invalid() {
+        return Err("无法创建测量用的设备上下文。".into());
+    }
+    let old = SelectObject(dc, HGDIOBJ(app.fonts.body.0));
+    let mut units: Vec<u16> = text.encode_utf16().collect();
+    let mut rc = RECT { left: 0, top: 0, right: app.s(WIDTH - 2 * PAD), bottom: 0 };
+    DrawTextW(dc, &mut units, &mut rc, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
+    SelectObject(dc, HGDIOBJ(old.0));
+    let _ = DeleteDC(dc);
+    let text_h = ((rc.bottom - rc.top).max(1) as f64 * 96.0 / app.dpi as f64).ceil() as i32;
+    let text_top = dialog::TITLE_HEIGHT + 14;
+    let button_top = text_top + text_h + 22;
+    let height = button_top + 36 + 20;
+
+    let mut dlg = dialog::Dialog::new(
+        app.hinstance,
+        app.dpi,
+        app.dialog_fonts(),
+        app.look(),
+        app.config.transparency,
+    );
+    dlg.create(
+        w!("ScreenWordMessage"),
+        "ScreenWord 截图查词",
+        WIDTH,
+        height,
+        app as *mut App as *const c_void,
+    )?;
+    app.message = dlg.hwnd;
+
+    let mut paragraph = Item::text(ID_MSG_TEXT, text, Role::Paragraph);
+    paragraph.rect = RECT {
+        left: PAD,
+        top: text_top,
+        right: WIDTH - PAD,
+        bottom: text_top + text_h,
+    };
+    dlg.push(paragraph);
+    let mut ok = Item::button(ID_MSG_OK, "确定", ID_MSG_OK, true);
+    ok.rect = RECT {
+        left: WIDTH - PAD - 96,
+        top: button_top,
+        right: WIDTH - PAD,
+        bottom: button_top + 36,
+    };
+    dlg.push(ok);
+    // 默认焦点放在“确定”上，回车直接关掉。
+    dlg.focus = Some(ID_MSG_OK);
+    app.message_dialog = Some(dlg);
+    Ok(())
+}
+
+unsafe fn handle_message_command(app: &mut App, wparam: WPARAM) {
+    let id = wparam.0 & 0xffff;
+    let code = wparam.0 >> 16;
+    if (code == dialog::NOTIFY_CLICK && id == ID_MSG_OK) || code == dialog::NOTIFY_ENTER {
+        close_message(app);
+    }
+}
+
+unsafe extern "system" fn message_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_NCCREATE {
+        finish_nccreate(hwnd, lparam);
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    let Some(app) = app_from(hwnd) else {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    };
+    if let Some(dlg) = app.message_dialog.as_mut() {
+        if let Some(result) = dlg.dispatch(hwnd, msg, wparam, lparam) {
+            return result;
+        }
+    }
+    match msg {
+        WM_COMMAND => {
+            handle_message_command(app, wparam);
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            close_message(app);
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            if app.message == hwnd {
+                app.message = HWND::default();
+                app.message_dialog = None;
+                let owner = app.message_owner;
+                app.message_owner = HWND::default();
+                if !owner.0.is_null() {
+                    let _ = EnableWindow(owner, true);
+                }
+            }
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
 }
 
 /// 打开卡片「⋯」菜单：玻璃浮层，排在卡片外侧，不遮挡卡片。
@@ -1654,6 +1815,7 @@ unsafe fn exit_app(app: &mut App) {
     }
     app.exiting = true;
     app.menu.close();
+    close_message(app);
     app.save_window_position();
     app.save_config();
     if app.overlay.0.is_null() {
@@ -1994,7 +2156,7 @@ unsafe fn save_settings(app: &mut App) -> bool {
         _ => "auto".into(),
     };
     if cfg.backend != app.config.backend && (app.busy || app.dsh_busy) {
-        message_box(app.settings, "等待当前查询或连接完成后，再切换模型后端。", MB_ICONWARNING);
+        app.show_message(app.settings, "等待当前查询或连接完成后，再切换模型后端。");
         return false;
     }
     cfg.base_url = base_url;
@@ -2010,38 +2172,36 @@ unsafe fn save_settings(app: &mut App) -> bool {
     cfg.timeout_secs = match timeout_text.trim().parse::<u64>() {
         Ok(v) if (5..=600).contains(&v) => v,
         _ => {
-            message_box(app.settings, "请求超时必须为 5 到 600 之间的整数。", MB_ICONWARNING);
+            app.show_message(app.settings, "请求超时必须为 5 到 600 之间的整数。");
             return false;
         }
     };
     if cfg.backend == Backend::OpenAi && cfg.endpoint().is_err() {
-        message_box(
+        app.show_message(
             app.settings,
             "Base URL 无效。应以 http:// 或 https:// 开头，例如 http://127.0.0.1:8787/v1。",
-            MB_ICONWARNING,
         );
         return false;
     }
     if cfg.backend == Backend::OpenAi && cfg.model.trim().is_empty() {
-        message_box(app.settings, "模型名称不能为空。", MB_ICONWARNING);
+        app.show_message(app.settings, "模型名称不能为空。");
         return false;
     }
     let new_hotkey = match hotkey::parse(&hotkey_text) {
         Ok(h) => h,
         Err(e) => {
-            message_box(app.settings, &format!("热键无效：{e}"), MB_ICONWARNING);
+            app.show_message(app.settings, &format!("热键无效：{e}"));
             return false;
         }
     };
     let old_hotkey = app.hotkey.clone();
     if let Err(e) = try_register_hotkey(app, &new_hotkey, false) {
-        message_box(
+        app.show_message(
             app.settings,
             &format!(
                 "热键 {} 无法注册，可能已被 LunaTranslator 等程序占用。\n{e}\n\n请换一个组合键。",
                 new_hotkey.label
             ),
-            MB_ICONWARNING,
         );
         if app.hotkey.is_none() {
             app.hotkey = old_hotkey;
@@ -2053,7 +2213,7 @@ unsafe fn save_settings(app: &mut App) -> bool {
     app.hotkey = Some(new_hotkey);
     if let Err(e) = cfg.save(&app.paths.config_file) {
         logging::error(0, "config_save", &e);
-        message_box(app.settings, &format!("保存设置失败：{e}"), MB_ICONERROR);
+        app.show_message(app.settings, &format!("保存设置失败：{e}"));
         return false;
     }
     app.config = cfg;
@@ -2313,7 +2473,7 @@ unsafe fn handle_detail_command(app: &mut App, wparam: WPARAM) {
                             dlg.set_title("ScreenWord 查词记录（已复制）");
                         }
                     }
-                    Err(e) => message_box(app.detail, &format!("复制失败：{e}"), MB_ICONERROR),
+                    Err(e) => app.show_message(app.detail, &format!("复制失败：{e}")),
                 }
             }
         }

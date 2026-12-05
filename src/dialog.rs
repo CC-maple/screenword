@@ -26,7 +26,8 @@ use windows::Win32::Graphics::Gdi::{
     GetTextMetricsW, HBRUSH, IntersectClipRect, InvalidateRect, ReleaseDC, ScreenToClient,
     SelectClipRgn, SelectObject, SetBkColor, SetBkMode, SetTextColor, SetViewportOrgEx,
     ValidateRect, DRAW_TEXT_FORMAT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX,
-    DT_SINGLELINE, DT_VCENTER, HDC, HFONT, HGDIOBJ, OPAQUE, PAINTSTRUCT, TEXTMETRICW,
+    DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, HDC, HFONT, HGDIOBJ, OPAQUE, PAINTSTRUCT,
+    TEXTMETRICW,
     TRANSPARENT,
 };
 use windows::Win32::UI::Controls::{
@@ -67,6 +68,8 @@ pub enum Role {
     Section,
     Label,
     Hint,
+    /// 多行段落：自动换行，不截断。
+    Paragraph,
 }
 
 pub enum Kind {
@@ -1263,7 +1266,7 @@ impl Dialog {
                 Kind::Text { text, role } => {
                     let font = match role {
                         Role::Section => strong,
-                        Role::Label => body,
+                        Role::Label | Role::Paragraph => body,
                         Role::Hint => small,
                     };
                     let target = match role {
@@ -1271,7 +1274,11 @@ impl Dialog {
                         _ => ink,
                     };
                     let mut rc = r;
-                    draw_text(target, text, font, &mut rc, DT_LEFT | single | DT_END_ELLIPSIS);
+                    if *role == Role::Paragraph {
+                        draw_text(target, text, font, &mut rc, DT_LEFT | DT_WORDBREAK);
+                    } else {
+                        draw_text(target, text, font, &mut rc, DT_LEFT | single | DT_END_ELLIPSIS);
+                    }
                 }
                 Kind::Button { text, .. } => {
                     let mut rc = r;
