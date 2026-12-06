@@ -1,0 +1,5 @@
+{
+  "status": "查词失败",
+  "source": "The bridge keeper is waiting.",
+  "error": "模型接口超时，请稍后重试或调大“请求超时”。"
+}

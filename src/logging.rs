@@ -189,7 +189,7 @@ pub fn error(req: u64, stage: &str, message: &str) {
         message: message.replace(['\r', '\n'], " "),
         request_id: req,
     };
-    if let Ok(mut slot) = logger_cell().lock() {
+    if let Ok(slot) = logger_cell().lock() {
         if let Some(logger) = slot.as_ref() {
             let path = last_error_path(&logger.dir);
             if let Ok(json) = serde_json::to_vec_pretty(&entry) {

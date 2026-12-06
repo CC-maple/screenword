@@ -1,0 +1,380 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ScreenWord · A 版原型</title>
+<style>
+  :root {
+    font-family: "Inter", "Noto Sans SC", "Segoe UI", "Microsoft YaHei UI", sans-serif;
+    color: #1b2428;
+    background: #ecefed;
+    --panel: #18202a;
+    --input: #121922;
+    --line: #35414e;
+    --text: #f1f4f6;
+    --muted: #aebaca;
+    --accent: #a4e2c7;
+    --tint: .5;
+  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body { margin: 0; }
+  button, input, select, output { font: inherit; }
+  button, summary { cursor: pointer; }
+  button, input, select { min-width: 0; }
+  :focus-visible { outline: 2px solid #54b48b; outline-offset: 3px; }
+  main { width: min(1134px, calc(100% - 56px)); margin: auto; padding: 44px 0; }
+  header { padding-bottom: 22px; border-bottom: 1px solid #cbd2cd; }
+  .wordmark { color: #2f6051; font-size: 13px; font-weight: 720; letter-spacing: .05em; }
+  h1 { margin: 6px 0 0; font-size: clamp(27px, 3.8vw, 40px); letter-spacing: -.035em; }
+  h2, h3, p { margin: 0; }
+  .board { display: grid; grid-template-columns: minmax(0, 1.06fr) minmax(0, 1fr); gap: 27px; margin-top: 22px; align-items: start; }
+  .column { min-width: 0; }
+  .column-head { min-height: 36px; margin-bottom: 10px; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; }
+  .column-head h2 { font-size: 17px; font-weight: 650; }
+  .segments { display: inline-flex; gap: 2px; padding: 3px; background: #dbe2dd; border-radius: 8px; }
+  .segments button { padding: 5px 10px; border: 0; background: transparent; border-radius: 5px; color: #3c514a; font-size: 13px; white-space: nowrap; }
+  .segments button[aria-pressed="true"] { background: #fff; color: #17392e; font-weight: 650; box-shadow: 0 1px 3px #203b2a22; }
+  .scene {
+    min-height: 365px; position: relative; isolation: isolate; overflow: hidden; border-radius: 13px;
+    display: grid; grid-template-rows: minmax(248px, 1fr) auto;
+    background: radial-gradient(ellipse at 70% 40%, #90734d, transparent 45%), linear-gradient(165deg, #213549 5%, #536658 72%, #253a36);
+  }
+  .scene::before, .scene::after { content: ""; position: absolute; inset: 0; z-index: -1; }
+  .scene::before { background: linear-gradient(135deg, #75938a, #284649 65%); clip-path: polygon(0 48%, 19% 28%, 30% 43%, 43% 22%, 60% 48%, 75% 34%, 100% 54%, 100% 100%, 0 100%); }
+  .scene::after { background: linear-gradient(150deg, #36504a, #263633 75%); clip-path: polygon(0 66%, 18% 58%, 34% 73%, 55% 65%, 75% 69%, 100% 53%, 100% 100%, 0 100%); }
+  .card-position { padding: 34px 22px 20px; display: grid; place-items: start end; min-width: 0; }
+  .lookup {
+    width: min(100%, var(--card-width, 226px)); padding: 11px 13px 12px;
+    border: 1px solid #d7e5f047; border-radius: 10px; color: var(--text);
+    background: rgb(15 22 32 / var(--tint)); box-shadow: 0 6px 17px #07101845;
+  }
+  .scene[data-state="dialogue"] { --card-width: 354px; }
+  .scene[data-state="error"] { --card-width: 306px; }
+  .lookup-top { display: flex; gap: 10px; justify-content: space-between; align-items: baseline; }
+  .source, .translation, .history-content p { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.45; }
+  .source { font-size: 15px; color: #e0e8ef; }
+  .translation { margin-top: 3px; font-family: "Noto Sans SC", "Microsoft YaHei UI", sans-serif; font-size: 15px; }
+  .lookup-actions { display: flex; align-items: center; gap: 3px; flex: none; }
+  .lookup-actions button, .lookup-actions summary {
+    color: var(--text); font-size: 12px; line-height: 20px; padding: 0 5px;
+    border: 1px solid transparent; border-radius: 4px; background: transparent;
+  }
+  .lookup-actions summary { list-style: none; font-size: 17px; }
+  .lookup-actions summary::-webkit-details-marker { display: none; }
+  .lookup-actions button:hover, .lookup-actions summary:hover { background: #f4f9ff21; }
+  .lookup-actions details { position: relative; }
+  .lookup-menu {
+    position: absolute; z-index: 2; right: 0; top: calc(100% + 4px); min-width: 108px;
+    padding: 3px; background: var(--panel); border: 1px solid var(--line); border-radius: 7px; box-shadow: 0 4px 14px #06121960;
+  }
+  .lookup-menu button { display: block; width: 100%; text-align: left; padding: 3px 7px; white-space: nowrap; }
+  .failure { margin-top: 8px; color: #fff1d3; font-size: 14px; line-height: 1.4; }
+  .link-button { border: 0; padding: 0; color: var(--accent); background: none; text-align: left; }
+  .link-button:hover { text-decoration: underline; }
+  .failure button { font-size: 13px; display: block; margin-top: 6px; }
+  .game-text { align-self: end; justify-self: start; margin: 0 22px 22px; max-width: calc(100% - 44px); padding: 9px 12px; border-radius: 5px; background: #081213bb; color: #f6ecd4; }
+  .game-text span { display: block; font-size: 11px; color: #e0ceab; margin-bottom: 3px; }
+  .game-text p { font-size: 13px; line-height: 1.4; }
+  .window { color-scheme: dark; min-width: 0; background: var(--panel); color: var(--text); border: 1px solid #242e3a; border-radius: 13px; box-shadow: 0 8px 24px #283b3924; }
+  #settings-view { background: rgb(24 32 42 / .90); }
+  .window-title { padding: 11px 16px; border-bottom: 1px solid var(--line); display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 42px; }
+  .window-title h3 { font-size: 14px; font-weight: 650; }
+  .window-title output { color: var(--accent); font-size: 12px; }
+  .settings-body { padding: 0 16px; }
+  .section { padding: 13px 0; }
+  .section + .section { border-top: 1px solid var(--line); }
+  .section h3 { margin: 0 0 9px; font-size: 14px; font-weight: 650; }
+  .rows { display: grid; gap: 9px; }
+  .pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; align-items: start; }
+  .field { display: grid; gap: 4px; color: var(--muted); font-size: 12px; min-width: 0; }
+  .field > input:not([type="range"]), .field select, .search {
+    min-height: 32px; width: 100%; border: 1px solid var(--line); border-radius: 6px;
+    background: var(--input); padding: 5px 8px; color: var(--text); font-size: 13px;
+  }
+  .field select { appearance: none; padding-right: 25px; }
+  .select { position: relative; }
+  .select::after { content: ""; position: absolute; width: 6px; height: 6px; border: solid var(--muted); border-width: 0 1.5px 1.5px 0; transform: rotate(45deg); top: 11px; right: 11px; pointer-events: none; }
+  .advanced summary, .data-folder summary { color: var(--muted); font-size: 13px; }
+  .advanced[open] summary { margin-bottom: 8px; }
+  .dsh-actions { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+  .connection-state { margin-right: auto; color: var(--muted); font-size: 13px; overflow-wrap: anywhere; }
+  .connection-state[data-state="error"] { color: #f5cc96; }
+  .connection-state[data-state="connected"] { color: var(--accent); }
+  .appearance { grid-template-columns: minmax(0, 1fr) 125px; }
+  .slider-title { display: flex; justify-content: space-between; gap: 6px; }
+  .slider-title output { color: var(--text); font-variant-numeric: tabular-nums; }
+  .field input[type="range"] { width: 100%; margin: 0; height: 32px; accent-color: var(--accent); }
+  .actions { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; padding: 10px 16px; border-top: 1px solid var(--line); }
+  .action-pair { display: flex; gap: 7px; }
+  .btn { padding: 5px 10px; min-height: 30px; border: 1px solid var(--line); border-radius: 6px; background: #252f3b; color: var(--text); font-size: 13px; white-space: nowrap; }
+  .btn:hover { background: #35414e; }
+  .primary { color: #122c24; background: var(--accent); border-color: var(--accent); font-weight: 650; }
+  .primary:hover { background: #c3f1db; }
+  .data-folder { position: relative; }
+  .folder-note { position: absolute; bottom: 29px; left: 0; width: min(340px, calc(100vw - 65px)); padding: 9px; background: #24303b; color: var(--text); border: 1px solid var(--line); border-radius: 7px; font-size: 12px; overflow-wrap: anywhere; }
+  .folder-note button { display: block; margin-top: 7px; }
+  .history-area { display: grid; gap: 10px; padding: 13px 16px; }
+  .history-list { display: grid; gap: 4px; }
+  .history-row {
+    display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 8px; width: 100%;
+    padding: 7px 8px; text-align: left; border: 1px solid transparent; border-radius: 6px;
+    background: transparent; color: var(--text); font-size: 13px;
+  }
+  .history-row[aria-pressed="true"] { background: #263544; border-color: #405563; }
+  .history-row span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .history-row time { color: var(--muted); font-size: 12px; }
+  .history-content { border-top: 1px solid var(--line); padding-top: 12px; display: grid; gap: 6px; }
+  .history-content .btn { justify-self: start; margin-top: 3px; }
+  @media (max-width: 830px) { .board { grid-template-columns: minmax(0, 1fr); } .scene { min-height: 305px; grid-template-rows: minmax(200px, 1fr) auto; } }
+  @media (max-width: 440px) { main { width: calc(100% - 24px); padding-top: 23px; } .board { gap: 20px; } .appearance { grid-template-columns: minmax(0, 1fr) 96px; } }
+</style>
+<main>
+  <header>
+    <div class="wordmark">ScreenWord</div>
+    <h1>A 版界面原型</h1>
+  </header>
+  <div class="board">
+    <section class="column" aria-label="结果浮窗原型">
+      <div class="column-head">
+        <h2>结果浮窗</h2>
+        <div class="segments" role="group" aria-label="样例">
+          <button type="button" data-sample="word" aria-pressed="true">短词</button>
+          <button type="button" data-sample="dialogue" aria-pressed="false">长对话</button>
+          <button type="button" data-sample="error" aria-pressed="false">连接错误</button>
+        </div>
+      </div>
+      <div class="scene" data-state="word">
+        <div class="card-position">
+          <article class="lookup" aria-label="查词结果">
+            <div class="lookup-top">
+              <p id="source" class="source" lang="en"></p>
+              <div class="lookup-actions">
+                <button id="copy-result" type="button">复制</button>
+                <details id="lookup-actions">
+                  <summary aria-label="更多浮窗操作">⋯</summary>
+                  <div class="lookup-menu">
+                    <button data-copy-field="source" type="button">复制原文</button>
+                    <button data-copy-field="translation" type="button">复制释义</button>
+                    <button data-open-view="history" type="button">历史记录</button>
+                    <button data-open-view="settings" type="button">设置</button>
+                  </div>
+                </details>
+              </div>
+            </div>
+            <p id="translation" class="translation"></p>
+            <div id="failure" class="failure" hidden>
+              连接中断，暂时没有译文。
+              <button id="open-connection" class="link-button" type="button">打开连接设置</button>
+            </div>
+          </article>
+        </div>
+        <div class="game-text"><span>画面原文</span><p id="game-source" lang="en"></p></div>
+      </div>
+    </section>
+
+    <section class="column" aria-label="设置和记录原型">
+      <div class="column-head">
+        <h2>设置与记录</h2>
+        <div class="segments" role="group" aria-label="窗口">
+          <button type="button" data-view="settings" aria-pressed="true">设置</button>
+          <button type="button" data-view="history" aria-pressed="false">历史记录</button>
+        </div>
+      </div>
+      <div class="window" id="settings-view">
+        <div class="window-title"><h3>ScreenWord 设置</h3><output id="settings-status" aria-live="polite"></output></div>
+        <form id="settings">
+          <div class="settings-body">
+            <section class="section">
+              <h3>模型</h3>
+              <div class="rows">
+                <div class="pair">
+                  <label class="field">模型后端<span class="select"><select name="backend"><option value="openai">OpenAI 兼容</option><option value="dsh">本地 DSH</option></select></span></label>
+                  <label class="field">识别方式<span class="select"><select name="capture"><option value="ocr">OCR 文本</option><option value="image">原始截图</option></select></span></label>
+                </div>
+                <div id="openai-fields" class="rows">
+                  <label class="field">接口地址<input name="baseUrl" value="http://127.0.0.1:8787/v1" spellcheck="false"></label>
+                  <div class="pair">
+                    <label class="field">API Key<input name="apiKey" type="password" placeholder="输入客户端 Key" autocomplete="off"></label>
+                    <label class="field">模型名称<input name="model" value="gpt-6-luna" spellcheck="false"></label>
+                  </div>
+                </div>
+                <div class="dsh-actions" id="dsh-fields" hidden>
+                  <span id="connection-state" class="connection-state" aria-live="polite">对话未连接</span>
+                  <button id="connect" class="btn" type="button">连接 DSH</button>
+                  <button id="new-session" class="btn" type="button">新建对话</button>
+                </div>
+                <details class="advanced">
+                  <summary>高级</summary>
+                  <div class="pair">
+                    <label class="field">请求超时（秒）<input name="timeout" type="number" min="5" max="600" value="120" required></label>
+                    <label id="reasoning-field" class="field">推理强度<span class="select"><select name="reasoning"><option value="">关闭</option><option value="low">low</option><option value="medium" selected>medium</option><option value="high">high</option></select></span></label>
+                  </div>
+                </details>
+              </div>
+            </section>
+            <section class="section">
+              <h3>浮窗</h3>
+              <div class="pair appearance">
+                <label class="field" for="transparency">
+                  <span class="slider-title"><span>底板透明度</span><output for="transparency" id="transparency-value">50%</output></span>
+                  <input id="transparency" name="transparency" type="range" min="0" max="80" value="50">
+                </label>
+                <label class="field">截图热键<input name="hotkey" value="Alt+W" spellcheck="false"></label>
+              </div>
+            </section>
+          </div>
+          <div class="actions">
+            <details class="data-folder">
+              <summary>数据目录</summary>
+              <div class="folder-note"><code id="path">%LOCALAPPDATA%\Programs\ScreenWord\data</code><button type="button" id="copy-path" class="link-button">复制路径</button></div>
+            </details>
+            <div class="action-pair"><button id="cancel" class="btn" type="button">取消</button><button class="btn primary" type="submit">保存</button></div>
+          </div>
+        </form>
+      </div>
+      <div class="window" id="history-view" hidden>
+        <div class="window-title"><h3>查词历史</h3></div>
+        <div class="history-area">
+          <input id="search" class="search" type="search" placeholder="搜索原文或释义" aria-label="搜索历史">
+          <div class="history-list" id="history-list"></div>
+          <p class="connection-state" id="empty-history" hidden>没有匹配的记录。</p>
+          <article class="history-content" id="history-content" aria-label="记录详情">
+            <p class="source" id="history-source" lang="en"></p>
+            <p class="translation" id="history-translation"></p>
+            <button id="copy-history" type="button" class="btn">复制这条记录</button>
+          </article>
+        </div>
+      </div>
+    </section>
+  </div>
+</main>
+<script>
+  const $ = selector => document.querySelector(selector);
+  const $$ = selector => [...document.querySelectorAll(selector)];
+  const records = [
+    { source: "adventures", translation: "冒险经历", time: "22:40" },
+    { source: "All packed and ready to rock. Let’s move! Keep an eye on the trail, and wait at the old watchtower if we get separated.", translation: "都收拾好了，出发吧！留意路上的动静。要是走散了，就在旧瞭望塔等着。", time: "22:35" },
+    { source: "Meet the scout before sunrise.", translation: "日出前与侦察员会合。", time: "22:28" },
+  ];
+  const samples = { word: records[0], dialogue: records[1], error: records[2] };
+  let sample = samples.word;
+  let selectedRecord = records[0];
+  const form = $("#settings");
+  let saved = new FormData(form);
+
+  function showSample(state) {
+    sample = samples[state];
+    $(".scene").dataset.state = state;
+    $("#source").textContent = $("#game-source").textContent = sample.source;
+    $("#translation").textContent = sample.translation;
+    $("#translation").hidden = $("#copy-result").hidden = state === "error";
+    $('[data-copy-field="translation"]').hidden = state === "error";
+    $("#failure").hidden = state !== "error";
+    $$("[data-sample]").forEach(button => button.setAttribute("aria-pressed", button.dataset.sample === state));
+  }
+
+  function showView(view) {
+    $("#settings-view").hidden = view !== "settings";
+    $("#history-view").hidden = view !== "history";
+    $$("[data-view]").forEach(button => button.setAttribute("aria-pressed", button.dataset.view === view));
+    $("#lookup-actions").open = false;
+  }
+
+  function syncBackend() {
+    const local = form.elements.backend.value === "dsh";
+    $("#openai-fields").hidden = $("#reasoning-field").hidden = local;
+    $("#dsh-fields").hidden = !local;
+  }
+
+  function setConnection(state, text) {
+    const status = $("#connection-state");
+    status.dataset.state = state;
+    status.textContent = text;
+  }
+
+  function syncTransparency() {
+    const value = Number(form.elements.transparency.value);
+    document.documentElement.style.setProperty("--tint", (100 - value) / 100);
+    $("#transparency-value").value = value + "%";
+  }
+
+  async function copy(button, value) {
+    const label = button.textContent;
+    try {
+      await navigator.clipboard.writeText(value);
+      button.textContent = "已复制";
+    } catch {
+      const field = document.createElement("textarea");
+      field.value = value;
+      field.style.position = "fixed";
+      field.style.opacity = "0";
+      document.body.append(field);
+      field.select();
+      button.textContent = document.execCommand("copy") ? "已复制" : "复制不可用";
+      field.remove();
+    }
+    setTimeout(() => { button.textContent = label; }, 1300);
+  }
+
+  function showHistory() {
+    const query = $("#search").value.trim().toLowerCase();
+    const visible = records.filter(item => (item.source + " " + item.translation).toLowerCase().includes(query));
+    const list = $("#history-list");
+    if (!visible.includes(selectedRecord)) selectedRecord = visible[0];
+    list.replaceChildren();
+    for (const item of visible) {
+      const row = document.createElement("button");
+      row.type = "button";
+      row.className = "history-row";
+      row.setAttribute("aria-pressed", item === selectedRecord);
+      const text = document.createElement("span");
+      text.textContent = item.source;
+      const time = document.createElement("time");
+      time.textContent = item.time;
+      row.append(text, time);
+      row.addEventListener("click", () => { selectedRecord = item; showHistory(); });
+      list.append(row);
+    }
+    $("#empty-history").hidden = Boolean(selectedRecord);
+    $("#history-content").hidden = !selectedRecord;
+    if (selectedRecord) {
+      $("#history-source").textContent = selectedRecord.source;
+      $("#history-translation").textContent = selectedRecord.translation;
+    }
+  }
+
+  $$("[data-sample]").forEach(button => button.addEventListener("click", () => showSample(button.dataset.sample)));
+  $$("[data-view]").forEach(button => button.addEventListener("click", () => showView(button.dataset.view)));
+  $$("[data-open-view]").forEach(button => button.addEventListener("click", () => showView(button.dataset.openView)));
+  $$("[data-copy-field]").forEach(button => button.addEventListener("click", () => copy(button, sample[button.dataset.copyField])));
+  $("#copy-result").addEventListener("click", event => copy(event.currentTarget, sample.source + "\n" + sample.translation));
+  $("#copy-history").addEventListener("click", event => copy(event.currentTarget, selectedRecord.source + "\n" + selectedRecord.translation));
+  $("#copy-path").addEventListener("click", event => copy(event.currentTarget, $("#path").textContent));
+  $("#search").addEventListener("input", showHistory);
+  form.elements.backend.addEventListener("change", syncBackend);
+  form.elements.transparency.addEventListener("input", syncTransparency);
+  $("#open-connection").addEventListener("click", () => {
+    showView("settings");
+    form.elements.backend.value = "dsh";
+    syncBackend();
+    setConnection("error", "连接中断");
+  });
+  $("#connect").addEventListener("click", () => setConnection("connected", "已连接，将复用此对话"));
+  $("#new-session").addEventListener("click", () => setConnection("connected", "已新建对话"));
+  form.addEventListener("input", () => { $("#settings-status").value = ""; });
+  form.addEventListener("submit", event => {
+    event.preventDefault();
+    saved = new FormData(form);
+    $("#settings-status").value = "已保存预览";
+  });
+  $("#cancel").addEventListener("click", () => {
+    for (const [name, value] of saved) form.elements[name].value = value;
+    syncBackend();
+    syncTransparency();
+    $("#settings-status").value = "已恢复上次保存";
+  });
+  showSample("word");
+  showHistory();
+</script>
+</html>

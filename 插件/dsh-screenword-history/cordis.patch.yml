@@ -1,0 +1,6 @@
+- insert:
+    - id: screenword-history
+      name: dsh-screenword-history
+      config: {}
+      # cwd 留空即自动推导；便携版或自定义目录时再指定：
+      # cwd: '%LOCALAPPDATA%\Programs\ScreenWord\data'

@@ -1,0 +1,250 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ScreenWord · 浮窗对比</title>
+  <style>
+    :root {
+      color-scheme: light;
+      font-family: "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
+      background: #f4f5f2;
+      color: #182723;
+      --panel-opacity: .5;
+      --accent: #235a4b;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; }
+    button, input { font: inherit; }
+    button { cursor: pointer; }
+    :focus-visible { outline: 2px solid #328b70; outline-offset: 3px; }
+    main { width: min(1240px, calc(100% - 64px)); margin: 0 auto; padding: 48px 0; }
+    .brand { color: var(--accent); font-size: 13px; font-weight: 750; letter-spacing: .06em; }
+    h1 { margin: 10px 0 24px; font-size: clamp(28px, 4vw, 44px); letter-spacing: -.045em; }
+    .controls {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+      gap: 16px; padding: 12px 0; border-block: 1px solid #d6ded8;
+    }
+    .samples { display: flex; gap: 3px; padding: 3px; background: #e4eae5; border-radius: 8px; }
+    .samples button {
+      border: 0; border-radius: 6px; padding: 7px 13px; background: transparent;
+      color: #3f544a; font-size: 13px; white-space: nowrap;
+    }
+    .samples button[aria-pressed="true"] {
+      background: #fff; box-shadow: 0 1px 3px #1a3a271b; color: #19382c; font-weight: 650;
+    }
+    .opacity { display: flex; align-items: center; gap: 10px; font-size: 13px; color: #3f544a; }
+    .opacity input { width: 110px; accent-color: var(--accent); }
+    output { min-width: 3ch; font-variant-numeric: tabular-nums; }
+    .comparison { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 20px; margin-top: 24px; }
+    .option { overflow: hidden; min-width: 0; border: 1px solid #dce4dd; border-radius: 14px; background: #fff; }
+    .preview {
+      position: relative; isolation: isolate; overflow: hidden; display: grid;
+      grid-template-rows: minmax(236px, auto) auto;
+      color: #fff;
+      background:
+        radial-gradient(ellipse at 73% 49%, #cbb886 0, #a48c63 16%, transparent 48%),
+        linear-gradient(160deg, #101724 4%, #374a57 45%, #78795f 78%, #354238);
+    }
+    .landscape { position: absolute; inset: 0; z-index: -1; }
+    .landscape::before, .landscape::after {
+      content: ""; position: absolute; inset: 0;
+    }
+    .landscape::before {
+      background: linear-gradient(#61716d, #344e4b 74%, #132724);
+      clip-path: polygon(0 48%, 10% 35%, 18% 40%, 29% 21%, 48% 51%, 60% 36%, 69% 49%, 85% 29%, 100% 58%, 100% 100%, 0 100%);
+    }
+    .landscape::after {
+      background: linear-gradient(165deg, #203a37, #162725 70%);
+      clip-path: polygon(0 61%, 17% 56%, 29% 65%, 47% 77%, 68% 65%, 83% 60%, 100% 66%, 100% 100%, 0 100%);
+    }
+    .scene-label {
+      position: absolute; z-index: 1; left: 14px; top: 13px;
+      color: #f4e8c9; font-size: 10px; font-weight: 650; letter-spacing: .08em; text-transform: uppercase;
+    }
+    .demo-zone { display: grid; min-width: 0; padding: 37px 13px 14px; }
+    .dictionary .demo-zone { place-items: start end; }
+    .parallel .demo-zone { place-items: center; }
+    .subtitle .demo-zone { place-items: end stretch; }
+    .game-text {
+      justify-self: center; align-self: end; max-width: calc(100% - 28px); margin: 0 0 13px;
+      padding: 5px 9px; background: #0c151acc; border-radius: 4px;
+      color: #f6e9c9; font-size: 12px; line-height: 1.35; text-align: center;
+    }
+    .float {
+      min-width: 0; color: #f7f9fc; border: 1px solid #ffffff36;
+      background: rgb(15 23 35 / var(--panel-opacity)); backdrop-filter: blur(9px);
+      box-shadow: 0 8px 22px #060e1a55; overflow-wrap: anywhere;
+    }
+    .float p { margin: 0; }
+    .source { color: #ced8e3; font-size: 12px; line-height: 1.45; }
+    .translation { font-size: 16px; font-weight: 650; line-height: 1.45; }
+    .copy {
+      align-self: start; flex: none; padding: 2px 5px; border: 1px solid #ffffff30;
+      border-radius: 4px; background: #ffffff0e; color: #eef5fb; font-size: 10px; white-space: nowrap;
+    }
+    .copy:hover { background: #ffffff25; }
+    .dictionary .float { width: min(100%, 246px); padding: 9px 11px 10px; border-radius: 11px; }
+    .dictionary .source { font-size: 14px; }
+    .dictionary .translation { font-size: 15px; font-weight: 550; }
+    .dictionary .float-top { display: flex; justify-content: space-between; align-items: start; gap: 8px; }
+    .dictionary .translation { margin-top: 4px; }
+    .parallel .float { width: 100%; border-radius: 9px; }
+    .parallel .float-top {
+      display: grid; grid-template-columns: 1fr 1fr auto; align-items: center; gap: 5px;
+      padding: 4px 8px; border-bottom: 1px solid #ffffff26; color: #ced8e3; font-size: 10px;
+    }
+    .parallel .columns { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .parallel .columns > p { padding: 8px; font-size: 13px; }
+    .parallel .translation { border-left: 1px solid #ffffff26; }
+    .subtitle .float { display: flex; align-items: start; gap: 10px; padding: 6px 9px; border-radius: 6px; }
+    .subtitle .lines { flex: 1; min-width: 0; text-align: center; }
+    .subtitle .source { font-size: 11px; }
+    .subtitle .translation { font-size: 15px; }
+    .option-caption { padding: 13px 15px 16px; }
+    .option-caption h2 { margin: 0; font-size: 16px; }
+    .option-caption h2 span { margin-right: 6px; color: var(--accent); font-size: 12px; }
+    .option-caption p { margin: 5px 0 0; color: #4c6156; font-size: 13px; line-height: 1.5; }
+    @media (max-width: 1020px) { .comparison { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+    @media (max-width: 660px) {
+      main { width: calc(100% - 28px); padding-top: 26px; }
+      .comparison { grid-template-columns: 1fr; gap: 14px; }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <div class="brand">ScreenWord</div>
+      <h1>浮窗方案对比</h1>
+    </header>
+
+    <div class="controls">
+      <div class="samples" role="group" aria-label="示例文本">
+        <button type="button" data-sample="word" aria-pressed="true">单词</button>
+        <button type="button" data-sample="dialogue" aria-pressed="false">对话</button>
+        <button type="button" data-sample="quest" aria-pressed="false">任务提示</button>
+      </div>
+      <label class="opacity" for="opacity">
+        底板透明度
+        <input id="opacity" type="range" min="0" max="80" value="50">
+        <output for="opacity">50%</output>
+      </label>
+    </div>
+
+    <div class="comparison">
+      <article class="option dictionary">
+        <div class="preview">
+          <div class="landscape" aria-hidden="true"></div>
+          <span class="scene-label">Golden Savanna</span>
+          <div class="demo-zone">
+            <div class="float">
+              <div class="float-top">
+                <p class="source" lang="en">Golden Savanna</p>
+                <button class="copy" type="button">复制</button>
+              </div>
+              <p class="translation">金色草原</p>
+            </div>
+          </div>
+          <p class="game-text" lang="en">Golden Savanna</p>
+        </div>
+        <div class="option-caption">
+          <h2><span>A</span>词典卡片</h2>
+          <p>原文在上，释义在下，短词只占两行。</p>
+        </div>
+      </article>
+
+      <article class="option parallel">
+        <div class="preview">
+          <div class="landscape" aria-hidden="true"></div>
+          <span class="scene-label">Golden Savanna</span>
+          <div class="demo-zone">
+            <div class="float">
+              <div class="float-top">
+                <span>英文</span>
+                <span>中文</span>
+                <button class="copy" type="button">复制</button>
+              </div>
+              <div class="columns">
+                <p class="source" lang="en">Golden Savanna</p>
+                <p class="translation">金色草原</p>
+              </div>
+            </div>
+          </div>
+          <p class="game-text" lang="en">Golden Savanna</p>
+        </div>
+        <div class="option-caption">
+          <h2><span>B</span>双栏对照</h2>
+          <p>英文和中文并排，方便来回对照。</p>
+        </div>
+      </article>
+
+      <article class="option subtitle">
+        <div class="preview">
+          <div class="landscape" aria-hidden="true"></div>
+          <span class="scene-label">Golden Savanna</span>
+          <div class="demo-zone">
+            <div class="float">
+              <div class="lines">
+                <p class="source" lang="en">Golden Savanna</p>
+                <p class="translation">金色草原</p>
+              </div>
+              <button class="copy" type="button">复制</button>
+            </div>
+          </div>
+          <p class="game-text" lang="en">Golden Savanna</p>
+        </div>
+        <div class="option-caption">
+          <h2><span>C</span>游戏字幕条</h2>
+          <p>细横条放在游戏原字幕上方，中文更醒目。</p>
+        </div>
+      </article>
+    </div>
+  </main>
+
+  <script>
+    const samples = {
+      word: ["Golden Savanna", "金色草原"],
+      dialogue: ["All packed and ready to rock. Let’s move!", "东西都收拾好了，出发吧！"],
+      quest: ["Meet the scout at the old watchtower before sunrise.", "日出前到旧瞭望塔与侦察员会合。"],
+    };
+    const sampleButtons = document.querySelectorAll("[data-sample]");
+    const sourceFields = document.querySelectorAll(".source, .game-text");
+    const translations = document.querySelectorAll(".translation");
+    const opacity = document.querySelector("#opacity");
+    const opacityOutput = document.querySelector("output");
+
+    for (const button of sampleButtons) {
+      button.addEventListener("click", () => {
+        const [source, translation] = samples[button.dataset.sample];
+        sourceFields.forEach(field => { field.textContent = source; });
+        translations.forEach(field => { field.textContent = translation; });
+        sampleButtons.forEach(item => item.setAttribute("aria-pressed", item === button));
+      });
+    }
+
+    opacity.addEventListener("input", () => {
+      document.documentElement.style.setProperty("--panel-opacity", 1 - opacity.value / 100);
+      opacityOutput.value = `${opacity.value}%`;
+    });
+
+    for (const button of document.querySelectorAll(".copy")) {
+      button.addEventListener("click", async () => {
+        const translation = button.closest(".float").querySelector(".translation");
+        try {
+          await navigator.clipboard.writeText(translation.textContent);
+          button.textContent = "已复制";
+        } catch {
+          const range = document.createRange();
+          range.selectNodeContents(translation);
+          const selection = window.getSelection();
+          selection.removeAllRanges();
+          selection.addRange(range);
+          button.textContent = "已选中";
+        }
+        setTimeout(() => { button.textContent = "复制"; }, 1500);
+      });
+    }
+  </script>
+</body>
+</html>

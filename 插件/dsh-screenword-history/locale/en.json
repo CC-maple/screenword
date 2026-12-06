@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "ScreenWord session history",
+    "description": "A sidebar panel for skimming ScreenWord's DSH lookup sessions. Cold reads only, so it takes no write handle and ScreenWord keeps writing.",
+    "detail": "docs/DETAIL.md"
+  }
+}

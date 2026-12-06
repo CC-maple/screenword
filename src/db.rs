@@ -9,6 +9,7 @@ pub struct Entry {
     pub translation: String,
     pub created_at: i64,
     pub time_text: String,
+    pub screenshot_path: Option<String>,
 }
 
 pub struct Store {
@@ -25,22 +26,48 @@ impl Store {
                id INTEGER PRIMARY KEY AUTOINCREMENT,
                source TEXT NOT NULL,
                translation TEXT NOT NULL,
-               created_at INTEGER NOT NULL
+               created_at INTEGER NOT NULL,
+               screenshot_path TEXT
              );
              CREATE INDEX IF NOT EXISTS idx_history_created
-               ON history(created_at DESC, id DESC);
-             PRAGMA user_version=1;",
+               ON history(created_at DESC, id DESC);",
         )
         .map_err(|e| format!("初始化历史数据库失败：{e}"))?;
+        let has_screenshot_col: bool = {
+            let mut stmt = conn
+                .prepare("PRAGMA table_info(history)")
+                .map_err(|e| format!("检查历史表结构失败：{e}"))?;
+            let cols = stmt
+                .query_map([], |row| row.get::<_, String>(1))
+                .map_err(|e| format!("读取历史表结构失败：{e}"))?;
+            let found = cols.filter_map(Result::ok).any(|name| name == "screenshot_path");
+            found
+        };
+        if !has_screenshot_col {
+            conn.execute("ALTER TABLE history ADD COLUMN screenshot_path TEXT", [])
+                .map_err(|e| format!("迁移历史数据库失败：{e}"))?;
+        }
+        conn.execute_batch("PRAGMA user_version=2;")
+            .map_err(|e| format!("更新历史数据库版本失败：{e}"))?;
         Ok(Self { conn })
     }
 
     pub fn add(&self, source: &str, translation: &str) -> Result<Entry, String> {
+        self.add_with_screenshot(source, translation, None)
+    }
+
+    pub fn add_with_screenshot(
+        &self,
+        source: &str,
+        translation: &str,
+        screenshot_path: Option<&str>,
+    ) -> Result<Entry, String> {
         let created_at = now_unix();
+        let shot = screenshot_path.map(str::trim).filter(|s| !s.is_empty());
         self.conn
             .execute(
-                "INSERT INTO history(source, translation, created_at) VALUES (?1, ?2, ?3)",
-                params![source, translation, created_at],
+                "INSERT INTO history(source, translation, created_at, screenshot_path) VALUES (?1, ?2, ?3, ?4)",
+                params![source, translation, created_at, shot],
             )
             .map_err(|e| format!("写入历史记录失败：{e}"))?;
         Ok(Entry {
@@ -49,6 +76,7 @@ impl Store {
             translation: translation.to_string(),
             created_at,
             time_text: format_local_time(created_at),
+            screenshot_path: shot.map(str::to_owned),
         })
     }
 
@@ -59,7 +87,7 @@ impl Store {
             let mut stmt = self
                 .conn
                 .prepare(
-                    "SELECT id, source, translation, created_at
+                    "SELECT id, source, translation, created_at, screenshot_path
                      FROM history ORDER BY created_at DESC, id DESC LIMIT ?1",
                 )
                 .map_err(|e| format!("读取历史失败：{e}"))?;
@@ -70,11 +98,12 @@ impl Store {
                         row.get::<_, String>(1)?,
                         row.get::<_, String>(2)?,
                         row.get::<_, i64>(3)?,
+                        row.get::<_, Option<String>>(4)?,
                     ))
                 })
                 .map_err(|e| format!("读取历史失败：{e}"))?;
             for row in rows {
-                let (id, source, translation, created_at) =
+                let (id, source, translation, created_at, screenshot_path) =
                     row.map_err(|e| format!("读取历史失败：{e}"))?;
                 out.push(Entry {
                     id,
@@ -82,6 +111,7 @@ impl Store {
                     translation,
                     created_at,
                     time_text: format_local_time(created_at),
+                    screenshot_path,
                 });
             }
         } else {
@@ -89,7 +119,7 @@ impl Store {
             let mut stmt = self
                 .conn
                 .prepare(
-                    "SELECT id, source, translation, created_at
+                    "SELECT id, source, translation, created_at, screenshot_path
                      FROM history
                      WHERE source LIKE ?1 OR translation LIKE ?1
                      ORDER BY created_at DESC, id DESC LIMIT ?2",
@@ -102,11 +132,12 @@ impl Store {
                         row.get::<_, String>(1)?,
                         row.get::<_, String>(2)?,
                         row.get::<_, i64>(3)?,
+                        row.get::<_, Option<String>>(4)?,
                     ))
                 })
                 .map_err(|e| format!("读取历史失败：{e}"))?;
             for row in rows {
-                let (id, source, translation, created_at) =
+                let (id, source, translation, created_at, screenshot_path) =
                     row.map_err(|e| format!("读取历史失败：{e}"))?;
                 out.push(Entry {
                     id,
@@ -114,6 +145,7 @@ impl Store {
                     translation,
                     created_at,
                     time_text: format_local_time(created_at),
+                    screenshot_path,
                 });
             }
         }
@@ -154,6 +186,44 @@ mod tests {
         }
         let store = Store::open(&path).unwrap();
         assert_eq!(store.count().unwrap(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migrates_v1_database_and_persists_screenshot_path() {
+        let dir = std::env::temp_dir().join(format!(
+            "screenword-db-mig-{}-{}",
+            std::process::id(),
+            crate::util::now_unix()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("v1.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE history (
+                   id INTEGER PRIMARY KEY AUTOINCREMENT,
+                   source TEXT NOT NULL,
+                   translation TEXT NOT NULL,
+                   created_at INTEGER NOT NULL
+                 );
+                 INSERT INTO history(source, translation, created_at) VALUES ('old', '旧记录', 100);
+                 PRAGMA user_version=1;",
+            )
+            .unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        store
+            .add_with_screenshot("new", "新记录", Some("screenshots/20261206-142000-0001.png"))
+            .unwrap();
+        let all = store.list("", 10).unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(
+            all[0].screenshot_path.as_deref(),
+            Some("screenshots/20261206-142000-0001.png")
+        );
+        assert_eq!(all[1].source, "old");
+        assert_eq!(all[1].screenshot_path, None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

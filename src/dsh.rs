@@ -1,4 +1,4 @@
-use crate::{config::DEFAULT_SYSTEM_PROMPT, logging};
+use crate::logging;
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -30,8 +30,12 @@ fn saved_session(data_dir: &Path) -> Result<Option<SavedSession>, String> {
     }
 }
 
+pub fn saved_session_id(data_dir: &Path) -> Result<Option<String>, String> {
+    saved_session(data_dir).map(|session| session.map(|session| session.session_id))
+}
+
 pub fn has_saved_session(data_dir: &Path) -> Result<bool, String> {
-    saved_session(data_dir).map(|s| s.is_some())
+    saved_session_id(data_dir).map(|session| session.is_some())
 }
 
 fn save_session(data_dir: &Path, session: &SavedSession) -> Result<(), String> {
@@ -56,18 +60,6 @@ fn resolve_persisted(
     match bound.map(str::trim).filter(|id| !id.is_empty()) {
         Some(id) => Ok(Some(SavedSession { session_id: id.to_string() })),
         None => saved(),
-    }
-}
-
-/// 拼接一轮 prompt 的文本。绑定会话默认已经带过指令，因此不再重复附带系统提示词。
-fn build_prompt_text(text: &str, has_image: bool, send_prompt: bool) -> String {
-    if !send_prompt {
-        return text.to_string();
-    }
-    if has_image {
-        format!("{DEFAULT_SYSTEM_PROMPT}\n\n输入是截图，请识别其中的文字并按要求输出。\n\n{text}")
-    } else {
-        format!("{DEFAULT_SYSTEM_PROMPT}\n\n{text}")
     }
 }
 
@@ -121,17 +113,36 @@ enum Frame {
 
 fn rpc_error(method: &str, error: &Value) -> String {
     let message = error["message"].as_str().unwrap_or("").to_lowercase();
+    let details = error["data"]["details"].as_str().unwrap_or("").to_lowercase();
     if message.contains("no api key") || message.contains("invalid api key") {
         return "DSH 模型没有可用的 API Key。请在 DSH 的模型页面配置当前供应商的凭据。".into();
     }
-    if method == "session/resume"
-        && ["session not found", "unknown session", "invalid session"]
+    if method == "session/resume" {
+        if details.contains("active write handle") || message.contains("active write handle") {
+            return "绑定的 DSH 会话被 DSH 桌面端占用（即使没打开它的标签页，桌面端也会常驻最近用过的会话）。请重启 DSH 桌面端后再连接。".into();
+        }
+        if message.contains("cwd does not match") || details.contains("cwd does not match") {
+            return "绑定的 DSH 会话工作目录不匹配，请核对绑定的会话 ID。".into();
+        }
+        if ["session not found", "unknown session", "invalid session"]
             .iter()
             .any(|reason| message.contains(reason))
-    {
-        return "保存的 DSH 对话已不可用，请在设置里主动新建对话。".into();
+        {
+            return "保存的 DSH 对话已不可用，请在设置里主动新建对话。".into();
+        }
     }
     format!("DSH {method} 返回错误（{}）。", error["code"])
+}
+
+/// 从 `session/list` 的结果里取出某个会话自己的工作目录。
+fn session_workspace(list: &Value, session_id: &str) -> Option<String> {
+    list["sessions"]
+        .as_array()?
+        .iter()
+        .find(|session| session["sessionId"].as_str() == Some(session_id))
+        .and_then(|session| session["cwd"].as_str())
+        .filter(|cwd| !cwd.is_empty())
+        .map(str::to_owned)
 }
 
 impl AcpProcess {
@@ -248,6 +259,10 @@ pub struct Connection {
 }
 
 impl Connection {
+    pub fn attached_session_id(&self) -> Option<&str> {
+        self.attached.as_deref()
+    }
+
     pub fn disconnect(&mut self) {
         self.process = None;
         self.attached = None;
@@ -297,7 +312,7 @@ impl Connection {
         if persisted.is_none() && !allow_new {
             return Err("尚未连接 DSH，请在设置中点击「连接 DSH」。".into());
         }
-        let cwd = std::path::absolute(data_dir).map_err(|e| format!("读取 DSH 工作目录失败：{e}"))?;
+        let mut cwd = std::path::absolute(data_dir).map_err(|e| format!("读取 DSH 工作目录失败：{e}"))?;
         if !self.process.as_mut().is_some_and(AcpProcess::running) {
             self.disconnect();
             let started = Instant::now();
@@ -331,12 +346,27 @@ impl Connection {
                 logging::debug(seq, "dsh_live_session_reused");
                 return Ok(saved.session_id);
             }
+            if bound.is_some() {
+                // 绑定的会话可能属于别的工作区，先取它自己的工作目录再 resume。
+                match process.call("session/list", json!({}), deadline, |_| {}) {
+                    Ok(list) => match session_workspace(&list, &saved.session_id) {
+                        Some(workspace) => {
+                            logging::info(seq, &format!("dsh_bound_workspace cwd={workspace}"));
+                            cwd = PathBuf::from(workspace);
+                        }
+                        None => {
+                            return Err("绑定的 DSH 会话不存在，请核对设置里的会话 ID。".to_string());
+                        }
+                    },
+                    Err(e) => logging::info(seq, &format!("dsh_session_list_failed error={e}")),
+                }
+            }
             let started = Instant::now();
             process.call("session/resume", json!({
                 "sessionId":saved.session_id, "cwd":cwd, "mcpServers":[]
             }), deadline, |_| {}).map_err(|e| {
                 if bound.is_some() {
-                    format!("绑定的 DSH 会话不可用（工作目录需为本程序数据目录）：{e}")
+                    e
                 } else {
                     format!("{e} 原 DSH 对话 ID 已保留，可重连或在设置里主动新建。")
                 }
@@ -369,36 +399,20 @@ impl Connection {
         let process = self.process.as_mut().expect("attached DSH connection");
         let started = Instant::now();
         let mut output = String::new();
-        let image = match image {
-            Some(png) if image_capable => Some(png),
-            Some(_) => {
-                logging::info(seq, "dsh_image_unsupported_falls_back_to_text");
-                None
+        // 系统提示词由 acp profile 的 system-prompt 提供，这里只发待查词的内容。
+        let prompt = match image {
+            Some(png) if image_capable => {
+                logging::info(seq, &format!("dsh_prompt_image bytes={}", png.len()));
+                vec![json!({
+                    "type":"image",
+                    "mimeType":"image/png",
+                    "data": base64::engine::general_purpose::STANDARD.encode(png),
+                })]
             }
-            None => None,
+            Some(_) => return Err("当前 DSH 模型不支持图片输入。".into()),
+            None if text.trim().is_empty() => return Err("未识别到文字，请重新框选。".into()),
+            None => vec![json!({"type":"text","text":text})],
         };
-        let send_prompt = bound.is_none();
-        if !send_prompt && image.is_none() && text.trim().is_empty() {
-            return Err("未识别到文字，请重新框选。".into());
-        }
-        logging::info(
-            seq,
-            &format!(
-                "dsh_system_prompt={} session={}",
-                if send_prompt { "sent" } else { "skipped" },
-                session_id.chars().take(8).collect::<String>()
-            ),
-        );
-        let text = build_prompt_text(text, image.is_some(), send_prompt);
-        let mut prompt = vec![json!({"type":"text","text":text})];
-        if let Some(png) = image {
-            logging::info(seq, &format!("dsh_prompt_image bytes={}", png.len()));
-            prompt.push(json!({
-                "type":"image",
-                "mimeType":"image/png",
-                "data": base64::engine::general_purpose::STANDARD.encode(png),
-            }));
-        }
         let response = process.call("session/prompt", json!({
             "sessionId":session_id,
             "prompt":prompt,
@@ -475,18 +489,14 @@ mod tests {
     }
 
     #[test]
-    fn bound_session_prompts_carry_no_system_prompt() {
-        let bound = build_prompt_text("frozen ruins", false, false);
-        assert_eq!(bound, "frozen ruins");
-        assert!(!bound.contains(DEFAULT_SYSTEM_PROMPT));
-
-        let auto = build_prompt_text("frozen ruins", false, true);
-        assert!(auto.contains(DEFAULT_SYSTEM_PROMPT));
-        assert!(auto.ends_with("frozen ruins"));
-
-        let image = build_prompt_text("", true, true);
-        assert!(image.contains("输入是截图"));
-        assert!(image.contains(DEFAULT_SYSTEM_PROMPT));
+    fn finds_the_bound_sessions_own_workspace() {
+        let list = json!({"sessions":[
+            {"sessionId":"a","cwd":"C:\\one"},
+            {"sessionId":"b","cwd":"C:\\two"}
+        ]});
+        assert_eq!(session_workspace(&list, "b").as_deref(), Some("C:\\two"));
+        assert_eq!(session_workspace(&list, "missing"), None);
+        assert_eq!(session_workspace(&json!({}), "a"), None);
     }
 
     #[test]

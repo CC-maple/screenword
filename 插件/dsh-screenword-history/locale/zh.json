@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "ScreenWord 查词记录",
+    "description": "在侧栏打开只读面板，快速翻看 ScreenWord 的 DSH 查词会话。走冷读，不占用写句柄，ScreenWord 可以照常写入。",
+    "detail": "docs/DETAIL.md"
+  }
+}

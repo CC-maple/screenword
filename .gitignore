@@ -17,3 +17,10 @@
 # 编辑器
 .vscode/
 .idea/
+
+# 防御性忽略个人运行与凭证文件
+.env
+*.log
+dsh-session.json
+config.json
+history.db
